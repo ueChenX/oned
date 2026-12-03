@@ -15,6 +15,6 @@
 	<key>CFBundleVersion</key>
 	<string>1.1.2</string>
 	<key>NSPrincipalClass</key>
-	<string>PSListController</string>
+	<string>SwapFixRootListController</string>
 </dict>
 </plist>
