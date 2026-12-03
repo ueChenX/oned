@@ -22,7 +22,7 @@ jobs:
         run: |
           set -eux
           mkdir -p out/SwapFix.bundle
-          clang -target arm64e-apple-ios14.0 -fobjc-arc -bundle -nodefaultlibs \
+          clang -target arm64-apple-ios14.0 -fobjc-arc -bundle -nodefaultlibs \
             -fuse-ld=lld \
             -Wl,-undefined,dynamic_lookup \
             -o out/SwapFix.bundle/SwapFix prefs/SwapFixRootListController.m
