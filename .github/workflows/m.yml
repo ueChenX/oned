@@ -1,8 +1,0 @@
-name: m
-on:
-  workflow_dispatch:
-jobs:
-  m:
-    runs-on: macos-14
-    steps:
-      - run: uname -a
