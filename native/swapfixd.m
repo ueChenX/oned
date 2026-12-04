@@ -14,10 +14,12 @@
 #include <glob.h>
 #include <limits.h>
 #include <mach-o/loader.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,8 +37,8 @@ static const uint64_t U64_MAX_ = 0xFFFFFFFFFFFFFFFFULL;
 static const uint64_t LOW48 = 0xFFFFFFFFFFFFULL;
 static const int INT_MAX_ = 0x7FFFFFFF;
 static const int SENTINEL = INT_MIN + 1;          // sysctl 不可读哨兵
-static const uint32_t CTLTYPE_INT = 2, CTLTYPE_QUAD = 4;
-static const uint32_t CTLFLAG_RD = 0x80000000u;
+static const uint32_t SF_CTLTYPE_INT = 2, SF_CTLTYPE_QUAD = 4;
+static const uint32_t SF_CTLFLAG_RD = 0x80000000u;
 
 static NSString * const TARGET_MACHINE = @"iPhone12,8";
 static NSString * const TARGET_OSVERSION = @"21D61";
@@ -480,8 +482,8 @@ static uint64_t resolve_oid_var(const char *leaf, int cur)
                 uint64_t arg1 = p_kread64(oid + arg1_off);
                 uint32_t arg2 = p_kread32(oid + 0x20);
                 uint64_t handler = p_kread64(oid + 0x30);
-                if (((kind & 0xF) != CTLTYPE_INT) && ((kind & 0xF) != CTLTYPE_QUAD)) continue;
-                if (!(kind & CTLFLAG_RD) || number > 65535) continue;
+                if (((kind & 0xF) != SF_CTLTYPE_INT) && ((kind & 0xF) != SF_CTLTYPE_QUAD)) continue;
+                if (!(kind & SF_CTLFLAG_RD) || number > 65535) continue;
                 if (!in_text(handler) || !in_data(arg1)) continue;
                 uint64_t cands[2] = {0};
                 int nc = 0;
