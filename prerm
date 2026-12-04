@@ -1,0 +1,5 @@
+#!/bin/sh
+launchctl bootout system/com.gavin.swapfixd >/dev/null 2>&1 || true
+rm -f /var/mobile/swapfixd.lock /var/mobile/protectd.alive 2>/dev/null || true
+# 内核参数在重启 / 重新越狱后自动恢复出厂（写入仅存在于内存）
+exit 0

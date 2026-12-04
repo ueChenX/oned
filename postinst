@@ -1,0 +1,60 @@
+#!/bin/sh
+# SwapFix SE2 移植版 postinst
+PREFS=/var/mobile/Library/Preferences/com.gavin.swapfix.plist
+
+# 1) 默认偏好（UI 也会 ensureDefaults，这里兜底）
+if [ ! -f "$PREFS" ]; then
+    cat > "$PREFS" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>protect_bids</key><array/>
+<key>protect_mode</key><string>hybrid</string>
+<key>swap_all_apps</key><true/>
+<key>swap_gb</key><real>2.0</real>
+</dict></plist>
+PLIST
+fi
+chown mobile:mobile "$PREFS" 2>/dev/null || true
+chmod 600 "$PREFS" 2>/dev/null || true
+
+# 2) 给 python3 签 memorystatus entitlements（band 保护循环需要）
+PY=/var/jb/usr/bin/python3
+LDID=/var/jb/usr/bin/ldid
+ENT=/var/jb/usr/local/etc/py3m.ent.plist
+if [ -x "$LDID" ] && [ -f "$ENT" ]; then
+    REAL="$PY"
+    while [ -L "$REAL" ]; do
+        T=$(readlink "$REAL")
+        case "$T" in
+            /*) REAL="$T" ;;
+            *) REAL="$(dirname "$REAL")/$T" ;;
+        esac
+    done
+    if [ -f "$REAL" ]; then
+        if "$LDID" -S"$ENT" "$REAL" 2>/dev/null; then
+            echo "SwapFix: python3 signed with memorystatus entitlements"
+        else
+            echo "SwapFix: WARN ldid sign failed, band protection may not work"
+        fi
+    fi
+fi
+if [ ! -x "$PY" ]; then
+    if [ -x /var/jb/usr/local/bin/swapfixd.native ]; then
+        echo "SwapFix: python3 not found (native daemon present, OK)."
+    else
+        echo "SwapFix: python3 not found - daemon cannot run until python3 is installed."
+    fi
+    echo "  在 Sileo(Procursus rootless 源) 安装 python3 后执行："
+    echo "  /var/jb/usr/bin/ldid -S/var/jb/usr/local/etc/py3m.ent.plist \$(readlink -f /var/jb/usr/bin/python3)"
+    echo "  然后：launchctl kickstart -k system/com.gavin.swapfixd"
+fi
+
+killall -9 cfprefsd >/dev/null 2>&1 || true
+launchctl bootout system/com.gavin.swapfixd >/dev/null 2>&1
+launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.gavin.swapfixd.plist >/dev/null 2>&1 || true
+killall -9 Preferences >/dev/null 2>&1 || true
+
+echo "SwapFix SE2 已安装。建议先跑只读探测："
+echo "  /var/jb/usr/bin/python3 /var/jb/usr/local/bin/swapfixd.py --probe"
+exit 0

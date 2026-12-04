@@ -1,0 +1,10 @@
+# 构建产物
+*.deb
+dist/
+.theos/
+__pycache__/
+*.pyc
+native/swapfixd.native
+native/swapfixd.native.entitlements.plist
+.DS_Store
+Thumbs.db

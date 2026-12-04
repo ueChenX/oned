@@ -1,0 +1,3 @@
+# 仓库内所有文件不做换行符转换：设备端脚本/plist 必须保持 LF，
+# Windows 上 core.autocrlf 也不得改动它们。
+* -text

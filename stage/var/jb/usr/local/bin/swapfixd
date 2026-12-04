@@ -1,0 +1,14 @@
+#!/var/jb/bin/sh
+# SwapFix SE2 daemon 启动器：优先原生二进制（CI 已编译），否则 python3
+NATIVE=/var/jb/usr/local/bin/swapfixd.native
+if [ -x "$NATIVE" ]; then
+    exec "$NATIVE" "$@"
+fi
+for PY in /var/jb/usr/bin/python3 /var/jb/usr/bin/python3.13 /var/jb/usr/bin/python3.12 /var/jb/usr/bin/python3.11 /var/jb/usr/bin/python3.10; do
+    if [ -x "$PY" ]; then
+        exec "$PY" /var/jb/usr/local/bin/swapfixd.py "$@"
+    fi
+done
+echo "SwapFix: no daemon available (no swapfixd.native, no python3 at /var/jb/usr/bin/)" 1>&2
+echo "  -> 在 Sileo 里安装 python3（Procursus rootless 源），或安装含原生版的 deb" 1>&2
+exit 1

@@ -1,0 +1,86 @@
+name: Build native daemon
+
+# 用 GitHub 的 macOS runner 编译 swapfixd.native（arm64e + ldid 签名 entitlements），
+# 再用 tools/build_deb.py 打出含原生二进制的 deb。
+# 触发：push 到 main/master、PR、或 Actions 页面手动 Run workflow。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-native:
+    name: Compile swapfixd.native (arm64e, signed)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build deps (ldid, xz)
+        run: brew install ldid xz
+
+      - name: Cache Theos + SDKs (macOS runner bills 10x, keep runs short)
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/theos
+          key: theos-sdks-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Theos + SDKs
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --recursive --depth=1 --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
+          git clone --depth=1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+      - name: Check SDK present
+        run: ls "$HOME/theos/sdks" | grep -i "iPhoneOS16.5.sdk" || (echo "SDK 16.5 missing"; exit 1)
+
+      - name: Sanity test (python daemon locator on mock kernel)
+        run: python3 tools/test_mock.py
+
+      - name: Build swapfixd.native
+        working-directory: native
+        env:
+          THEOS: /Users/runner/theos
+        run: |
+          make FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          ls -la swapfixd.native
+
+      - name: Verify binary (arm64e Mach-O + entitlements)
+        run: |
+          set -e
+          xxd -l 16 native/swapfixd.native
+          MAGIC="$(xxd -p -l 8 native/swapfixd.native)"
+          if [ "$MAGIC" != "cffaedfe0c000001" ]; then
+            # cffaedfe = MH_MAGIC_64 LE; 0c000001 = CPU_TYPE_ARM64; 02000080 = arm64e subtype
+            echo "unexpected Mach-O header: $MAGIC"; xxd -l 12 native/swapfixd.native; exit 1
+          fi
+          ldid -e native/swapfixd.native | tee native/swapfixd.native.entitlements.plist
+          grep -q "com.apple.private.memorystatus" native/swapfixd.native.entitlements.plist \
+            || (echo "ENTITLEMENTS MISSING"; exit 1)
+          codesign -dvv native/swapfixd.native 2>&1 | head -6 || true
+
+      - name: Package deb (native binary + python fallback + UI)
+        run: |
+          mkdir -p dist
+          python3 tools/build_deb.py --native native/swapfixd.native \
+            -o dist/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: swapfix-se2-native
+          path: |
+            dist/*.deb
+            native/swapfixd.native
+            native/swapfixd.native.entitlements.plist
+          if-no-files-found: error

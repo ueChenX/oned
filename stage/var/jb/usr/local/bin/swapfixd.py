@@ -1,0 +1,1384 @@
+#!/var/jb/usr/bin/python3
+# -*- coding: utf-8 -*-
+# swapfixd.py — SwapFix SE2 移植版 daemon
+#
+# 从 gavin 的 SwapFix 0.6.4 (iPhone14,6 / iOS 16.1.1 / 20B101) 移植到
+#   iPhone SE2 (iPhone12,8) / iOS 17.3.1 (21D61) / Dopamine 3.x (rootless)
+#
+# 移植原则（按《SwapFix-移植指南》执行）：
+#   1. 不硬编码任何内核偏移 —— 全部运行时动态定位 + 交叉校验：
+#      a) 有 sysctl 名字的参数：__cstring 找叶子名字字符串 → 数据段找指向它的
+#         qword（低 48 位匹配兼容 PAC）→ 解析 sysctl_oid（xnu-10002 实测：
+#         number@0x10 kind@0x14 arg1@0x18 arg2@0x20 name@0x28 handler@0x30；
+#         arg2==1 表示 EXPERIMENT_FACTOR，实际变量 = kread64(arg1)，
+#         即 experiment_spec.ptr 位于偏移 0；其余直接用 arg1）；
+#         每个候选变量都用 sysctl 当前值验证，多个候选不一致则拒绝写入；
+#      b) swap triple：扫数据段找 [a, 34a/10, 26a/10]（a∈[16,65536] 的 2 的幂，
+#         兼容 17a/10、13a/10 变体）；
+#      c) config 对：在 triple ±0x2000 找相邻 int (config, files)，
+#         files == 磁盘 swapfile 数量，files <= config；
+#   2. 能 sysctl -w 的先走 sysctl（idle_delay 等 RW 项）；失败再内核写；
+#   3. 每次内核写：先保存原值 → 写 → kread 读回 + sysctl 复核 →
+#      不一致立即回滚并标记失败；
+#   4. 设备 gate：默认只对 iPhone12,8 + 21D61 写内核，其余仅探测；
+#   5. 定位结果缓存 /var/mobile/swapfix.offsets.json（相对 kernel base），
+#      开机秒级校验复用；换系统/换机器自动重扫。
+#
+# 用法：
+#   swapfixd.py                # 守护模式（LaunchDaemon 默认）：定位→应用→保护循环
+#   swapfixd.py --probe        # 只读探测：打印定位+校验报告，绝不写内核
+#   swapfixd.py --apply-once   # 应用一次后退出
+#   swapfixd.py --status       # 打印当前 sysctl / swap 状态
+#   swapfixd.py --reset-cache  # 删除偏移缓存，强制重新扫描
+
+import ctypes
+import glob as globmod
+import json
+import os
+import plistlib
+import struct
+import sys
+import time
+import traceback
+
+UINT64_MAX = 0xFFFFFFFFFFFFFFFF
+INT_MAX = 0x7FFFFFFF
+LOW48 = 0xFFFFFFFFFFFF
+
+TARGET_MACHINE = "iPhone12,8"   # iPhone SE (2nd gen, A13, 3GB)
+TARGET_OSVERSION = "21D61"      # iOS 17.3.1
+
+CTLTYPE_MASK = 0xF
+CTLTYPE_INT = 2
+CTLTYPE_QUAD = 4
+CTLFLAG_RD = 0x80000000
+
+# memorystatus 进程状态位（kern_memorystatus.h）
+kMemorystatusSuspended = 0x01
+kMemorystatusFrozen = 0x02
+
+# memorystatus_control 命令（xnu-10002 kern_memorystatus.h）
+MEMORYSTATUS_CMD_GET_PRIORITY_LIST = 1
+MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES = 2
+
+BAND_PROTECTED = 95   # 保护 App：抬到 95，jetsam 基本杀不到
+BAND_FREEZER = 20     # 未保护 App：抬到 aging band 20，交给 freezer
+
+# 文件路径（与原版 0.6.4 保持一致，UI/文档零改动）
+PREFS_PLIST = "/var/mobile/Library/Preferences/com.gavin.swapfix.plist"
+LOG_PATH = "/var/mobile/Library/Logs/swapfixd.log"
+ALIVE_PATH = "/var/mobile/protectd.alive"
+STATUS_PATH = "/var/mobile/Library/Preferences/swapfix.status.json"
+BACKUP_PATH = "/var/mobile/swapfix.backup.json"
+OFFSETS_PATH = "/var/mobile/swapfix.offsets.json"
+LOCK_PATH = "/var/mobile/swapfixd.lock"
+TARGETS_JSON = "/var/jb/usr/local/etc/swapfix.targets.json"
+
+PROTECT_INTERVAL = 10      # 秒
+STATUS_INTERVAL = 60       # 秒
+SCAN_LOG_MB = 8            # 每扫 8MB 打一条进度日志
+DEFAULT_SCAN_BUDGET_MB = 96
+
+# ---------------------------------------------------------------------------
+# 命名目标：(结果键, targets.json 键, sysctl 全名, 叶子名, 默认值)
+# ---------------------------------------------------------------------------
+
+NAMED_TARGETS = [
+    ("swap_all_apps", "swap_all_apps",
+     "kern.memorystatus_swap_all_apps", "memorystatus_swap_all_apps", 1),
+    ("ratio", "freeze_private_shared_pages_ratio",
+     "kern.memorystatus_freeze_private_shared_pages_ratio",
+     "memorystatus_freeze_private_shared_pages_ratio", 0),
+    ("cand_band", "freeze_max_candidate_band",
+     "kern.memorystatus_freeze_max_candidate_band",
+     "memorystatus_freeze_max_candidate_band", 40),
+    ("min_processes", "freeze_min_processes",
+     "kern.memorystatus_freeze_min_processes",
+     "memorystatus_freeze_min_processes", 0),
+    ("pages_min", "freeze_pages_min",
+     "kern.memorystatus_freeze_pages_min",
+     "memorystatus_freeze_pages_min", 64),
+    ("pages_max", "freeze_pages_max",
+     "kern.memorystatus_freeze_pages_max",
+     "memorystatus_freeze_pages_max", INT_MAX),
+    ("proc_max", "freeze_processes_max",
+     "kern.memorystatus_freeze_processes_max",
+     "memorystatus_freeze_processes_max", 32),
+    ("demotions", "max_freeze_demotions_daily",
+     "kern.memorystatus_max_freeze_demotions_daily",
+     "memorystatus_max_freeze_demotions_daily", 4),
+]
+
+# 只走 sysctl 的 RW 项（PROC handler，无内核 OID 可定位）
+SYSCTL_ONLY_TARGETS = [
+    ("apps_idle", "apps_idle_delay_time",
+     "kern.memorystatus_apps_idle_delay_time", 0),
+    ("sysprocs_idle", "sysprocs_idle_delay_time",
+     "kern.memorystatus_sysprocs_idle_delay_time", 0),
+]
+
+# ---------------------------------------------------------------------------
+# 日志
+# ---------------------------------------------------------------------------
+
+_logfh = None
+
+
+def logmsg(msg):
+    global _logfh
+    line = "[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    try:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        if _logfh is None:
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 1024 * 1024:
+                keep = open(LOG_PATH, "r", errors="replace").read()[-200 * 1024:]
+                _logfh = open(LOG_PATH, "w")
+                _logfh.write(keep)
+            else:
+                _logfh = open(LOG_PATH, "a")
+        _logfh.write(line)
+        _logfh.flush()
+        try:
+            os.chown(LOG_PATH, 501, 501)
+        except Exception:
+            pass
+    except Exception as e:
+        sys.stderr.write("log failed: %s\n" % e)
+
+
+def chown_mobile(path):
+    try:
+        os.chown(path, 501, 501)
+        os.chmod(path, 0o644)
+    except Exception:
+        pass
+
+# ---------------------------------------------------------------------------
+# sysctl / uname
+# ---------------------------------------------------------------------------
+
+
+def sysctl_get_raw(name, want_bytes):
+    libc = ctypes.CDLL(None, use_errno=True)
+    buf = ctypes.create_string_buffer(want_bytes)
+    ln = ctypes.c_size_t(want_bytes)
+    rc = libc.sysctlbyname(name.encode(), buf, ctypes.byref(ln), None, 0)
+    if rc != 0:
+        return None
+    return buf.raw[: ln.value]
+
+
+def sysctl_get_int(name):
+    for nb in (4, 8):
+        raw = sysctl_get_raw(name, nb)
+        if raw is None:
+            continue
+        if nb == 4:
+            return struct.unpack("<i", raw)[0]
+        return struct.unpack("<q", raw)[0]
+    return None
+
+
+def sysctl_set_int(name, value):
+    libc = ctypes.CDLL(None, use_errno=True)
+    v = struct.pack("<i", int(value))
+    rc = libc.sysctlbyname(name.encode(), None, None, v, len(v))
+    return rc == 0, ctypes.get_errno()
+
+
+def sysctl_get_str(name):
+    """读字符串型 sysctl（如 kern.osversion -> "21D61"）。"""
+    raw = sysctl_get_raw(name, 256)
+    if raw is None:
+        return None
+    return raw.split(b"\0", 1)[0].decode(errors="replace")
+
+
+def uname_info():
+    """返回 (hw.machine, kern.osversion)，均为字符串。"""
+    machine = sysctl_get_str("hw.machine")
+    if not machine:
+        try:
+            libc = ctypes.CDLL(None)
+
+            class utsname(ctypes.Structure):
+                _fields_ = [(f, ctypes.c_char * 256) for f in
+                            ("sysname", "nodename", "release", "version", "machine")]
+            u = utsname()
+            if libc.uname(ctypes.byref(u)) == 0:
+                machine = u.machine.decode()
+        except Exception:
+            machine = None
+    osversion = sysctl_get_str("kern.osversion")
+    return machine, osversion
+
+# ---------------------------------------------------------------------------
+# jbroot / libjailbreak
+# ---------------------------------------------------------------------------
+
+
+def find_jbroot():
+    env = os.environ.get("CFFIXED_USER_HOME", "")
+    if ".jbroot-" in env:
+        cand = os.path.dirname(os.path.dirname(os.path.realpath(env)))
+        if os.path.isdir(cand):
+            return cand
+    for pat in ("/var/containers/Bundle/Application/.jbroot-*",
+                "/var/containers/Bundle/System/.jbroot-*"):
+        hits = sorted(globmod.glob(pat))
+        if hits:
+            return hits[-1]
+    return "/var/jb"
+
+
+class Jailbreak:
+    """ctypes 封装 libjailbreak（Dopamine / rootHide 通用）。"""
+
+    def __init__(self):
+        self.lib = None
+        self.base = 0
+        self.slide = 0
+        self.segments = {}     # name -> (runtime_addr, size)
+        self.sections = {}     # (seg, sect) -> (runtime_addr, size)
+        self.gsi = (0, 0, 0, 0)
+
+    def load(self):
+        jbroot = find_jbroot()
+        paths = [
+            os.path.join(jbroot, "basebin/libjailbreak.dylib"),
+            "/var/jb/basebin/libjailbreak.dylib",
+            "/var/jb/usr/lib/libjailbreak.dylib",
+            "/basebin/libjailbreak.dylib",
+        ]
+        for pat in ("/var/containers/Bundle/Application/.jbroot-*/basebin/libjailbreak.dylib",
+                    "/var/containers/Bundle/System/.jbroot-*/basebin/libjailbreak.dylib"):
+            paths += sorted(globmod.glob(pat))
+        tried = []
+        for p in paths:
+            if not os.path.exists(p):
+                continue
+            tried.append(p)
+            try:
+                lib = ctypes.CDLL(p)
+                lib.jbclient_initialize_primitives.restype = ctypes.c_int
+                lib.jbclient_initialize_primitives.argtypes = []
+                lib.kread32.restype = ctypes.c_uint32
+                lib.kread32.argtypes = [ctypes.c_uint64]
+                lib.kread64.restype = ctypes.c_uint64
+                lib.kread64.argtypes = [ctypes.c_uint64]
+                lib.kwrite32.restype = ctypes.c_int
+                lib.kwrite32.argtypes = [ctypes.c_uint64, ctypes.c_uint32]
+                lib.kwrite64.restype = ctypes.c_int
+                lib.kwrite64.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+                self.lib = lib
+                break
+            except OSError as e:
+                logmsg("dlopen %s: %s" % (p, e))
+        if self.lib is None:
+            logmsg("libjailbreak load failed; tried: %s" % (", ".join(tried) or "none"))
+            return False
+        rc = self.lib.jbclient_initialize_primitives()
+        if not rc:
+            logmsg("jbclient_initialize_primitives failed (jailbreakd reachable?)")
+            return False
+        try:
+            gsi = (ctypes.c_char * 128).in_dll(self.lib, "gSystemInfo").raw
+            self.gsi = struct.unpack("<QQQQ", gsi[:32])
+        except Exception as e:
+            logmsg("gSystemInfo read failed: %s" % e)
+            return False
+        slide, sbase, base, vbase = self.gsi
+        cand = []
+        if base:
+            cand.append(base)
+        if vbase:
+            cand += [vbase, (vbase + slide) & UINT64_MAX]
+        if sbase and slide:
+            cand.append((sbase + slide) & UINT64_MAX)
+        if sbase:
+            cand.append(sbase)
+        self.base = 0
+        for c in cand:
+            try:
+                if self.lib.kread32(ctypes.c_uint64(c)) == 0xFEEDFACF:
+                    self.base = c
+                    break
+            except Exception:
+                continue
+        if not self.base:
+            logmsg("base slide missing (kernel magic not found at any candidate)")
+            return False
+        logmsg("native daemon start base=0x%x gSystemInfo(slide=0x%x sbase=0x%x base=0x%x vbase=0x%x)"
+               % (self.base, slide, sbase, base, vbase))
+        return True
+
+    # ---- 原语 ----
+
+    def kread32(self, addr):
+        return self.lib.kread32(ctypes.c_uint64(addr))
+
+    def kread64(self, addr):
+        return self.lib.kread64(ctypes.c_uint64(addr))
+
+    def kwrite32(self, addr, val):
+        return self.lib.kwrite32(ctypes.c_uint64(addr), ctypes.c_uint32(val)) != 0
+
+    def kwrite64(self, addr, val):
+        return self.lib.kwrite64(ctypes.c_uint64(addr), ctypes.c_uint64(val)) != 0
+
+    def kread_bytes(self, addr, n):
+        out = bytearray()
+        for i in range(0, n, 8):
+            out += struct.pack("<Q", self.kread64(addr + i))
+        return bytes(out[:n])
+
+    # ---- Mach-O 段信息 ----
+
+    def parse_macho(self, cached=None):
+        if cached:
+            try:
+                text_vm = cached["text_vm"]
+                self.slide = (self.base - text_vm) & UINT64_MAX
+                self.segments = {n: ((vm + self.slide) & UINT64_MAX, s)
+                                 for n, (vm, s) in cached["segs"].items()}
+                self.sections = {tuple(k.split("/")): ((a + self.slide) & UINT64_MAX, s)
+                                 for k, (a, s) in cached["sects"].items()}
+                # 验证：__TEXT 段头 magic
+                a, _ = self.segments["__TEXT"]
+                if self.kread32(a) == 0xFEEDFACF:
+                    return True
+            except Exception:
+                pass
+            self.segments, self.sections, self.slide = {}, {}, 0
+        try:
+            hdr = self.kread_bytes(self.base, 32)
+            magic, cputype, cpusub, ftype, ncmds, sizeofcmds, flags, resv = \
+                struct.unpack("<IIIIIIII", hdr)
+            cap = min(sizeofcmds, 6 * 1024 * 1024)
+            blob = self.kread_bytes(self.base + 32, cap)
+        except Exception as e:
+            logmsg("macho header read failed: %s" % e)
+            return False
+        segs = {}
+        sects = {}
+        off = 0
+        for _ in range(ncmds):
+            if off + 8 > len(blob):
+                break
+            cmd, cmdsize = struct.unpack_from("<II", blob, off)
+            if cmd == 0x19 and off + 72 <= len(blob):     # LC_SEGMENT_64
+                segname = blob[off + 8:off + 24].rstrip(b"\0").decode(errors="replace")
+                vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", blob, off + 24)
+                nsects = struct.unpack_from("<I", blob, off + 64)[0]
+                segs[segname] = (vmaddr, vmsize)
+                so = off + 72
+                for _s in range(nsects):
+                    if so + 80 > len(blob):
+                        break
+                    sectname = blob[so:so + 16].rstrip(b"\0").decode(errors="replace")
+                    saddr, ssize = struct.unpack_from("<QQ", blob, so + 32)
+                    sects[(segname, sectname)] = (saddr, ssize)
+                    so += 80
+            if cmdsize <= 0:
+                break
+            off += cmdsize
+        if "__TEXT" not in segs:
+            logmsg("no __TEXT segment in kernel header")
+            return False
+        text_vm = segs["__TEXT"][0]
+        self.slide = 0 if text_vm == self.base else (self.base - text_vm) & UINT64_MAX
+        self.segments = {name: ((vm + self.slide) & UINT64_MAX, size)
+                         for name, (vm, size) in segs.items()}
+        self.sections = {k: ((a + self.slide) & UINT64_MAX, s)
+                         for k, (a, s) in sects.items()}
+        dat = [n for n in self.segments if n.startswith("__DATA") or n == "__BSS"]
+        logmsg("kernel segments: " + ", ".join(
+            "%s@0x%x+0x%x" % (n, self.segments[n][0], self.segments[n][1])
+            for n in sorted(self.segments)))
+        if not dat:
+            logmsg("WARNING: no data segments found")
+        self._macho_cache = {
+            "text_vm": text_vm,
+            "segs": {n: list(v) for n, v in segs.items()},
+            "sects": {"/".join(k): list(v) for k, v in sects.items()},
+        }
+        return True
+
+    def macho_cache(self):
+        return getattr(self, "_macho_cache", None)
+
+    def data_ranges(self, budget_bytes=None):
+        out = []
+        for n in ("__DATA_CONST", "__DATA", "__DATA_DIRTY", "__BSS", "__PRELINK_DATA"):
+            if n in self.segments:
+                a, s = self.segments[n]
+                if budget_bytes is not None:
+                    s = min(s, budget_bytes)
+                out.append((n, a, s))
+        return out
+
+    def in_data(self, addr):
+        return any(a <= addr < a + s for _, a, s in self.data_ranges())
+
+    def in_text(self, addr):
+        for n in ("__TEXT", "__TEXT_EXEC", "__PRELINK_TEXT"):
+            if n in self.segments:
+                a, s = self.segments[n]
+                if a <= addr < a + s:
+                    return True
+        return False
+
+# ---------------------------------------------------------------------------
+# 磁盘 swapfile 统计
+# ---------------------------------------------------------------------------
+
+
+def count_swapfiles():
+    n = set()
+    for pat in ("/var/vm/swapfile*", "/System/Volumes/VM/swapfile*",
+                "/private/var/vm/swapfile*", "/var/vm/swapfile*.*"):
+        for p in globmod.glob(pat):
+            try:
+                if os.path.isfile(p):
+                    n.add(os.path.realpath(p))
+            except Exception:
+                pass
+    return len(n)
+
+# ---------------------------------------------------------------------------
+# 内核定位器（单趟融合扫描，全部只读）
+# ---------------------------------------------------------------------------
+
+
+class KernelLocator:
+    def __init__(self, jb, scan_budget_mb=DEFAULT_SCAN_BUDGET_MB):
+        self.jb = jb
+        self.budget = scan_budget_mb * 1024 * 1024
+        self.strings = {}    # leaf -> [addr]
+        self.ptr_hits = {}   # str_addr -> [qword_addr]
+        self.triple = None   # (addr, a, b, c)
+        self._ptr_exact = {}
+        self._ptr_low48 = {}
+
+    # -- 第 1 步：__cstring 找叶子名字 --
+
+    def find_strings(self, leaves):
+        for leaf in leaves:
+            if leaf in self.strings:
+                continue
+            key = ("__TEXT", "__cstring")
+            if key in self.jb.sections:
+                a, s = self.jb.sections[key]
+            else:
+                a, s = self.jb.segments.get("__TEXT", (0, 0))
+            needle = leaf.encode() + b"\0"
+            hits = []
+            # 渐进式：kernel 主体的字符串在 __cstring 前部
+            for frac in (0.0625, 0.25, 1.0):
+                step = max(4096, int(s * frac))
+                found = self._scan_region(a, min(step, s), [needle], "cstring:" + leaf)
+                for h in found[needle]:
+                    # 完整字符串：前一个字节必须是 \0
+                    pre_ok = True
+                    if h > a:
+                        try:
+                            pre_ok = self.jb.kread_bytes(h - 8, 8)[7] == 0
+                        except Exception:
+                            pre_ok = False
+                    if pre_ok and h not in hits:
+                        hits.append(h)
+                if hits:
+                    break
+            self.strings[leaf] = hits
+        return self.strings
+
+    def _scan_region(self, start, size, needles, label):
+        found = {n: [] for n in needles}
+        maxlen = max(len(n) for n in needles)
+        window = b""
+        win_start = start
+        t0 = time.time()
+        for off in range(0, size, 8):
+            if off and off % (SCAN_LOG_MB * 1024 * 1024) == 0:
+                logmsg("scan %s: %d MB / %d MB (%.0fs)" %
+                       (label, off // (1024 * 1024), size // (1024 * 1024), time.time() - t0))
+            try:
+                q = self.jb.kread64(start + off)
+            except Exception:
+                window = b""
+                win_start = start + off + 8
+                continue
+            window += struct.pack("<Q", q)
+            if len(window) > maxlen + 8:
+                cut = len(window) - (maxlen + 8)
+                window = window[cut:]
+                win_start += cut
+            for n in needles:
+                i = window.find(n)
+                if i >= 0:
+                    found[n].append(win_start + i)
+        for n in needles:
+            found[n] = sorted(set(found[n]))
+        return found
+
+    # -- 第 2+3 步：单趟扫描数据段，同时找 OID 指针与 swap triple --
+
+    def _prepare_targets(self, str_addrs):
+        self._ptr_exact = {}
+        self._ptr_low48 = {}
+        for t in str_addrs:
+            self._ptr_exact[t] = t
+            self._ptr_low48.setdefault(t & LOW48, t)
+
+    def fused_data_scan(self):
+        """单趟扫描所有数据段：收集指向目标字符串的 qword + swap triple 候选。"""
+        all_addrs = [a for lst in self.strings.values() for a in lst]
+        self._prepare_targets(all_addrs)
+        triples = []
+        remain = self.budget
+        for segname, a, s in self.jb.data_ranges():
+            if remain <= 0:
+                logmsg("scan budget exhausted at %s" % segname)
+                break
+            span = min(s, remain)
+            remain -= span
+            span -= span % 8
+            t0 = time.time()
+            prev2 = prev1 = None
+            prev2_addr = prev1_addr = 0
+            for off in range(0, span, 8):
+                if off and off % (SCAN_LOG_MB * 1024 * 1024) == 0:
+                    logmsg("scan %s: %d MB / %d MB (%.0fs)" %
+                           (segname, off // (1024 * 1024), span // (1024 * 1024), time.time() - t0))
+                try:
+                    q = self.jb.kread64(a + off)
+                except Exception:
+                    prev2 = prev1 = None
+                    continue
+                # --- OID 指针 ---
+                t = self._ptr_exact.get(q)
+                if t is None and q:
+                    t = self._ptr_low48.get(q & LOW48)
+                    if t is not None and (q ^ t) & LOW48:
+                        t = None       # 低 48 位不匹配（PAC 位以外还有差异）
+                if t is not None:
+                    self.ptr_hits.setdefault(t, []).append(a + off)
+                # --- swap triple（滚动 3 qword 窗口：q[i-2], q[i-1], q[i]） ---
+                if prev1 is not None and prev2 is not None:
+                    if prev2_addr == prev1_addr - 8 and prev1_addr == (a + off) - 8:
+                        va, vb, vc = prev2, prev1, q
+                        if 16 <= va <= 65536 and (va & (va - 1)) == 0:
+                            if (vb == (34 * va) // 10 and vc == (26 * va) // 10) or \
+                               (vb == (17 * va) // 10 and vc == (13 * va) // 10):
+                                if (prev2_addr, va, vb, vc) not in triples:
+                                    triples.append((prev2_addr, va, vb, vc))
+                prev2, prev2_addr = prev1, prev1_addr
+                prev1, prev1_addr = q, a + off
+        # triple 去重：取 a 最大（主配置区）的那个
+        if triples:
+            triples.sort(key=lambda r: (-r[1], r[0]))
+            self.triple = triples[0]
+            if len(triples) > 1:
+                logmsg("triple candidates: %s" % [(hex(t[0]), t[1]) for t in triples])
+        return self.triple
+
+    # -- OID 解析 --
+
+    def resolve_oid_var(self, leaf, cur_value):
+        """返回 (var_addr 或 None, 说明)。"""
+        if cur_value is None:
+            return None, "sysctl unreadable"
+        s_addrs = self.strings.get(leaf)
+        if not s_addrs:
+            return None, "name string not found"
+        cands = []
+        for s in s_addrs:
+            for p in self.ptr_hits.get(s, []):
+                var = self._oid_var_at(p, cur_value)
+                if var:
+                    cands.append(var)
+        uniq = sorted(set(cands))
+        if len(uniq) == 1:
+            return uniq[0], "oid+0x%x" % (uniq[0] - self.jb.base)
+        if not uniq:
+            return None, "no validated oid"
+        return None, "ambiguous(%d)" % len(uniq)
+
+    def _oid_var_at(self, p_name, cur_value):
+        """p_name：存放 name 指针的 qword 地址。两种布局尝试。"""
+        for name_off, arg1_off in ((0x28, 0x18), (0x20, 0x10)):
+            oid = p_name - name_off
+            if oid % 8:
+                continue
+            try:
+                number = self.jb.kread32(oid + 0x10)
+                kind = self.jb.kread32(oid + 0x14)
+                arg1 = self.jb.kread64(oid + arg1_off)
+                arg2 = self.jb.kread32(oid + 0x20)
+                handler = self.jb.kread64(oid + 0x30)
+            except Exception:
+                continue
+            if (kind & CTLTYPE_MASK) not in (CTLTYPE_INT, CTLTYPE_QUAD):
+                continue
+            if not (kind & CTLFLAG_RD):
+                continue
+            if number < 0 or number > 65535:
+                continue
+            if not self.jb.in_text(handler) or not self.jb.in_data(arg1):
+                continue
+            cands = []
+            if arg2 == 1:      # EXPERIMENT_FACTOR: arg1 -> experiment_spec{ptr,...}
+                try:
+                    q0 = self.jb.kread64(arg1)
+                except Exception:
+                    q0 = 0
+                if q0 and self.jb.in_data(q0):
+                    cands.append(q0)
+            else:
+                cands.append(arg1)
+                try:
+                    q0 = self.jb.kread64(arg1)
+                except Exception:
+                    q0 = 0
+                if q0 and self.jb.in_data(q0) and q0 != arg1:
+                    cands.append(q0)
+            for c in cands:
+                if c % 4:
+                    continue
+                try:
+                    if self.jb.kread32(c) == cur_value:
+                        return c
+                except Exception:
+                    continue
+        return None
+
+    # -- config 对 --
+
+    def find_swap_config(self, triple_addr, disk_files):
+        lo = (triple_addr - 0x2000) & ~7
+        if lo < 8:
+            lo = 8
+        hi = triple_addr + 0x2000
+        hits = []
+        for addr in range(lo, hi, 4):
+            try:
+                x = self.jb.kread32(addr)
+                y = self.jb.kread32(addr + 4)
+            except Exception:
+                continue
+            if disk_files > 0:
+                if 1 <= x <= 64 and y == disk_files and y <= x:
+                    hits.append(addr)            # (config, files)
+                if 1 <= y <= 64 and x == disk_files and x <= y:
+                    hits.append(addr + 4)        # (files, config)
+            else:
+                # 磁盘暂无 swapfile：只认非 macOS 默认 5 或常见档位
+                if x in (5, 8, 16, 32) and y == 0:
+                    hits.append(addr)
+                if y in (5, 8, 16, 32) and x == 0:
+                    hits.append(addr + 4)
+        uniq = sorted(set(hits))
+        if len(uniq) == 1:
+            return uniq[0]
+        return None
+
+# ---------------------------------------------------------------------------
+# 偏好 / 目标值
+# ---------------------------------------------------------------------------
+
+
+def load_prefs():
+    try:
+        with open(PREFS_PLIST, "rb") as f:
+            d = plistlib.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_targets():
+    tg = {}
+    try:
+        with open(TARGETS_JSON) as f:
+            tg = json.load(f)
+    except Exception as e:
+        logmsg("targets.json load failed (%s), using built-in defaults" % e)
+    for _, key, _, _, dflt in NAMED_TARGETS:
+        tg.setdefault(key, dflt)
+    tg.setdefault("swap_files_config", 16)
+    tg.setdefault("swap_reclaim_threshold", UINT64_MAX)
+    tg.setdefault("swap_reclaim_minimum", UINT64_MAX)
+    prefs = load_prefs()
+    gb = prefs.get("swap_gb")
+    if gb is not None:
+        try:
+            files = int(round(float(gb) * 8))
+            if 1 <= files <= 64:
+                tg["swap_files_config"] = files
+        except Exception:
+            pass
+    return tg
+
+# ---------------------------------------------------------------------------
+# 应用器：定位 → 校验 → 写 → 读回 → 失败回滚
+# ---------------------------------------------------------------------------
+
+
+class Applier:
+    def __init__(self, jb, allow_write, dry_run=False, scan_budget_mb=DEFAULT_SCAN_BUDGET_MB):
+        self.jb = jb
+        self.allow_write = allow_write
+        self.dry_run = dry_run
+        self.loc = KernelLocator(jb, scan_budget_mb)
+        self.results = {}
+        self._cache = self._load_cache()
+
+    # ---- 偏移缓存 ----
+
+    def _load_cache(self):
+        try:
+            with open(OFFSETS_PATH) as f:
+                d = json.load(f)
+            machine, osversion = uname_info()
+            if d.get("machine") == machine and d.get("osversion") == osversion:
+                return d
+        except Exception:
+            pass
+        return {"machine": uname_info()[0], "osversion": uname_info()[1],
+                "base": "reloc", "vars": {}, "macho": None}
+
+    def _save_cache(self):
+        try:
+            self._cache["ts"] = time.time()
+            with open(OFFSETS_PATH, "w") as f:
+                json.dump(self._cache, f, indent=1)
+            chown_mobile(OFFSETS_PATH)
+        except Exception as e:
+            logmsg("offsets cache save failed: %s" % e)
+
+    def _cached_var(self, key, cur, target):
+        c = self._cache.get("vars", {}).get(key)
+        if not c or not self.jb.base:
+            return None
+        addr = self.jb.base + c["off"]
+        try:
+            if addr % 4 == 0 and self.jb.kread32(addr) in (cur, target):
+                return addr
+        except Exception:
+            pass
+        return None
+
+    # ---- 扫描准备（只在需要时执行一次） ----
+
+    def _ensure_scan(self, needed_leaves):
+        if getattr(self, "_scanned", False):
+            return
+        self._scanned = True
+        # 先试缓存命中
+        all_cached = True
+        for key, tkey, sysctl_name, leaf, dflt in NAMED_TARGETS:
+            cur = sysctl_get_int(sysctl_name)
+            if cur is None or self._cached_var(key, cur, self._tgt(tkey, dflt)) is None:
+                all_cached = False
+                break
+        c_triple = self._cache.get("vars", {}).get("triple")
+        if all_cached and c_triple and self.jb.base:
+            taddr = self.jb.base + c_triple["off"]
+            try:
+                a = self.jb.kread64(taddr)
+                b = self.jb.kread64(taddr + 8)
+                c = self.jb.kread64(taddr + 16)
+                if a == c_triple.get("orig_a") or b == UINT64_MAX:
+                    self.loc.triple = (taddr, a, b, c)
+            except Exception:
+                pass
+        if self.loc.triple:
+            # 缓存完全命中：把字符串表也标记为“不需要”
+            logmsg("offsets cache HIT — skip kernel scan")
+            return
+        logmsg("offsets cache MISS — full dynamic scan (first run may take minutes)")
+        macho_cached = self._cache.get("macho")
+        if not self.jb.parse_macho(macho_cached):
+            logmsg("macho parse failed; cannot scan")
+            return
+        mc = self.jb.macho_cache()
+        if mc:
+            self._cache["macho"] = mc
+        self.loc.find_strings([leaf for _, _, _, leaf, _ in NAMED_TARGETS])
+        self.loc.fused_data_scan()
+
+    def _tgt(self, tkey, dflt, targets=None):
+        return (targets or {}).get(tkey, dflt)
+
+    # ---- 命名参数 ----
+
+    def apply_named(self, key, tkey, sysctl_name, leaf, target):
+        cur = sysctl_get_int(sysctl_name)
+        rec = {"cur": cur, "target": target}
+        self.results[key] = rec
+        if cur is None:
+            rec.update(status="NO_SYSCTL")
+            return False
+        if cur == target:
+            rec.update(status="ALREADY", how="-")
+            return True
+        # 1) sysctl -w 优先（RW 项 / 实验因子可能直接可写）
+        if self.allow_write and not self.dry_run:
+            ok, err = sysctl_set_int(sysctl_name, target)
+            if ok and sysctl_get_int(sysctl_name) == target:
+                rec.update(status="APPLIED", how="sysctl-w")
+                return True
+        # 2) 内核写路径：先定位
+        var = self._cached_var(key, cur, target)
+        how = "cache"
+        if var is None:
+            self._ensure_scan(None)
+            var, detail = self.loc.resolve_oid_var(leaf, cur)
+            how = detail or "scan"
+        rec["how"] = how
+        rec["off"] = (var - self.jb.base) if var else None
+        if var is None:
+            rec.update(status="NOT_LOCATABLE")
+            return False
+        self._cache.setdefault("vars", {})[key] = {
+            "off": var - self.jb.base, "orig": cur, "target": target}
+        if not self.allow_write:
+            rec.update(status="PROBE_ONLY" if not self.dry_run else "DRYRUN")
+            return False
+        if self.dry_run:
+            rec.update(status="DRYRUN")
+            return False
+        logmsg("kwrite32 +0x%x = %d (%s)" % (var - self.jb.base, target, key))
+        if not self.jb.kwrite32(var, target):
+            rec.update(status="KW_FAIL")
+            return False
+        now = sysctl_get_int(sysctl_name)
+        if now != target:
+            logmsg("verify failed for %s (sysctl=%s) — rolling back" % (key, now))
+            self.jb.kwrite32(var, cur)      # 立即回滚
+            rec.update(status="VERIFY_FAIL_ROLLED_BACK")
+            return False
+        rec.update(status="APPLIED", how="kwrite+0x%x" % (var - self.jb.base))
+        return True
+
+    # ---- swap triple + config ----
+
+    def apply_swap(self, targets):
+        disk = count_swapfiles()
+        rec = {"disk_files": disk}
+        self.results["swap_triple"] = rec
+        # 定位 triple
+        c_triple = self._cache.get("vars", {}).get("triple")
+        triple = None
+        if c_triple and self.jb.base:
+            taddr = self.jb.base + c_triple["off"]
+            try:
+                a = self.jb.kread64(taddr)
+                b = self.jb.kread64(taddr + 8)
+                c = self.jb.kread64(taddr + 16)
+                if a == c_triple.get("orig_a") or b == UINT64_MAX:
+                    triple = (taddr, a, b, c)
+            except Exception:
+                triple = None
+        if triple is None:
+            self._ensure_scan(None)
+            triple = self.loc.triple
+            if triple:
+                self._cache.setdefault("vars", {})["triple"] = {
+                    "off": triple[0] - self.jb.base, "orig_a": triple[1],
+                    "orig_b": triple[2], "orig_c": triple[3]}
+        if not triple:
+            rec.update(status="NOT_FOUND")
+            return False
+        taddr, a, b, c = triple
+        rec.update(status="LOCATED", off=taddr - self.jb.base, a=a, b=b, c=c,
+                   target_b=targets["swap_reclaim_threshold"],
+                   target_c=targets["swap_reclaim_minimum"])
+        ok_any = True
+        if not self.allow_write:
+            rec["status"] = "PROBE_ONLY"
+            ok_any = False
+        else:
+            for idx, tkey, tgt in ((8, "swap_reclaim_threshold", targets["swap_reclaim_threshold"]),
+                                   (16, "swap_reclaim_minimum", targets["swap_reclaim_minimum"])):
+                cur = self.jb.kread64(taddr + idx)
+                if cur == tgt:
+                    continue
+                if self.dry_run:
+                    continue
+                logmsg("kwrite64 +0x%x = 0x%x (%s)" % (taddr + idx - self.jb.base, tgt, tkey))
+                if not self.jb.kwrite64(taddr + idx, tgt):
+                    rec["status"] = "KW_FAIL_" + tkey
+                    ok_any = False
+                    continue
+                if self.jb.kread64(taddr + idx) != tgt:
+                    self.jb.kwrite64(taddr + idx, cur)
+                    rec["status"] = "VERIFY_FAIL_" + tkey
+                    ok_any = False
+        # config
+        crec = {"disk_files": disk, "target": targets["swap_files_config"]}
+        self.results["swap_config"] = crec
+        cfg = None
+        c_cfg = self._cache.get("vars", {}).get("config")
+        if c_cfg and self.jb.base:
+            caddr = self.jb.base + c_cfg["off"]
+            try:
+                v = self.jb.kread32(caddr)
+                f = self.jb.kread32(caddr + 4)
+                if v in (c_cfg.get("orig"), targets["swap_files_config"]) and \
+                        f in (c_cfg.get("orig_files"), disk):
+                    cfg = caddr
+            except Exception:
+                cfg = None
+        if cfg is None:
+            self._ensure_scan(None)
+            cfg = self.loc.find_swap_config(triple[0], disk) if self.loc.triple else None
+            if cfg is not None:
+                self._cache.setdefault("vars", {})["config"] = {
+                    "off": cfg - self.jb.base, "orig": self.jb.kread32(cfg),
+                    "orig_files": self.jb.kread32(cfg + 4)}
+        if cfg is None:
+            crec.update(status="NOT_FOUND")
+            return ok_any and False
+        cur = self.jb.kread32(cfg)
+        crec.update(status="LOCATED", off=cfg - self.jb.base, cur=cur)
+        tgt = targets["swap_files_config"]
+        if cur == tgt:
+            crec["status"] = "ALREADY"
+        elif not self.allow_write:
+            crec["status"] = "PROBE_ONLY"
+        elif self.dry_run:
+            crec["status"] = "DRYRUN"
+        elif cur > tgt and disk > tgt:
+            crec["status"] = "NEED_REBOOT_SHRINK"
+            logmsg("缩容 %d->%d 需要重启手机（磁盘已有 %d 个 swapfile）" % (cur, tgt, disk))
+        else:
+            logmsg("kwrite32 +0x%x = %d (config)" % (cfg - self.jb.base, tgt))
+            if self.jb.kwrite32(cfg, tgt) and self.jb.kread32(cfg) == tgt:
+                crec["status"] = "APPLIED"
+            else:
+                self.jb.kwrite32(cfg, cur)
+                crec["status"] = "VERIFY_FAIL_ROLLED_BACK"
+        return ok_any
+
+    # ---- 总入口 ----
+
+    def apply_all(self, targets):
+        for key, tkey, sysctl_name, leaf, dflt in NAMED_TARGETS:
+            try:
+                self.apply_named(key, tkey, sysctl_name, leaf,
+                                 self._tgt(tkey, dflt, targets))
+            except Exception as e:
+                logmsg("apply %s error: %s\n%s" % (key, e, traceback.format_exc()))
+                self.results[key] = {"status": "ERROR", "err": str(e)}
+        for key, tkey, sysctl_name, dflt in SYSCTL_ONLY_TARGETS:
+            tgt = self._tgt(tkey, dflt, targets)
+            cur = sysctl_get_int(sysctl_name)
+            rec = {"cur": cur, "target": tgt, "how": "sysctl"}
+            if cur is None:
+                rec["status"] = "NO_SYSCTL"
+            elif cur == tgt:
+                rec["status"] = "ALREADY"
+            elif not self.allow_write:
+                rec["status"] = "PROBE_ONLY"
+            elif self.dry_run:
+                rec["status"] = "DRYRUN"
+            else:
+                ok, err = sysctl_set_int(sysctl_name, tgt)
+                rec["status"] = "APPLIED" if (ok and sysctl_get_int(sysctl_name) == tgt) \
+                    else "SYSCTL_FAIL(%d)" % err
+            self.results[key] = rec
+        # freezer 使能：只报告 + 尝试 sysctl 打开（不做内核写）
+        fe = sysctl_get_int("vm.freeze_enabled")
+        if fe is not None:
+            rec = {"cur": fe, "target": 1, "how": "sysctl"}
+            if fe == 1:
+                rec["status"] = "ALREADY"
+            elif not self.allow_write:
+                rec["status"] = "PROBE_ONLY"
+            elif self.dry_run:
+                rec["status"] = "DRYRUN"
+            else:
+                ok, err = sysctl_set_int("vm.freeze_enabled", 1)
+                rec["status"] = "APPLIED" if ok else "SYSCTL_FAIL(%s)" % err
+            self.results["freeze_enabled"] = rec
+        try:
+            self.apply_swap(targets)
+        except Exception as e:
+            logmsg("apply swap error: %s\n%s" % (e, traceback.format_exc()))
+            self.results["swap_triple"] = {"status": "ERROR", "err": str(e)}
+        self._save_cache()
+        return self.results
+
+# ---------------------------------------------------------------------------
+# 保护循环（memorystatus band 95 / 20）
+# ---------------------------------------------------------------------------
+
+
+class PriorityEntry(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_int32), ("priority", ctypes.c_int32),
+                ("user_data", ctypes.c_uint64), ("limit", ctypes.c_int32),
+                ("state", ctypes.c_uint32)]
+
+
+class PriorityProps(ctypes.Structure):
+    _fields_ = [("priority", ctypes.c_int32), ("user_data", ctypes.c_uint64)]
+
+
+_msc = None
+
+
+def _memorystatus_control():
+    global _msc
+    if _msc is not None:
+        return _msc
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        fn = libc.memorystatus_control
+        fn.restype = ctypes.c_int
+        fn.argtypes = [ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint32,
+                       ctypes.c_void_p, ctypes.c_size_t]
+        _msc = fn
+    except AttributeError:
+        SYS_memorystatus_control = 514
+        raw = libc.syscall
+        raw.restype = ctypes.c_int
+
+        def call(cmd, pid, flags, buf, size):
+            return raw(ctypes.c_long(SYS_memorystatus_control),
+                       ctypes.c_long(cmd), ctypes.c_long(pid),
+                       ctypes.c_long(flags), buf, ctypes.c_long(size))
+        _msc = call
+    return _msc
+
+
+_libproc = None
+
+
+def _libproc():
+    global _libproc
+    if _libproc is None:
+        _libproc = ctypes.CDLL("/usr/lib/system/libproc.dylib")
+        _libproc.proc_listallpids.restype = ctypes.c_int
+        _libproc.proc_pidpath.restype = ctypes.c_int
+        _libproc.proc_pidpath.argtypes = [ctypes.c_int32, ctypes.c_char_p, ctypes.c_uint32]
+    return _libproc
+
+
+def get_priority_list():
+    msc = _memorystatus_control()
+    n = _libproc().proc_listallpids(None, 0)
+    if n <= 0:
+        n = 1024
+    n = min(n, 2730)     # MEMORYSTATUS_BUFFERSIZE_MAX 65536 / 24 字节
+    arr = (PriorityEntry * n)()
+    rc = msc(MEMORYSTATUS_CMD_GET_PRIORITY_LIST, 0, 0, arr, ctypes.sizeof(arr))
+    if rc <= 0:
+        return None
+    return arr[: rc // ctypes.sizeof(PriorityEntry)]
+
+
+def set_band(pid, band):
+    msc = _memorystatus_control()
+    props = PriorityProps(band, 0)
+    rc = msc(MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES, pid, 0,
+             ctypes.byref(props), ctypes.sizeof(props))
+    return rc == 0
+
+
+_bid_cache = {}
+
+
+def bid_for_pid(pid):
+    try:
+        buf = ctypes.create_string_buffer(4096)
+        if _libproc().proc_pidpath(pid, buf, 4096) <= 0:
+            return None
+        path = buf.value.decode(errors="replace")
+    except Exception:
+        return None
+    if ".app/" not in path:
+        return None
+    appdir = path.split(".app/", 1)[0] + ".app"
+    if appdir in _bid_cache:
+        return _bid_cache[appdir]
+    bid = None
+    try:
+        with open(os.path.join(appdir, "Info.plist"), "rb") as f:
+            d = plistlib.load(f)
+        bid = d.get("CFBundleIdentifier")
+    except Exception:
+        pass
+    if bid:
+        _bid_cache[appdir] = bid
+    return bid
+
+
+def protect_tick(protect_bids):
+    """只动 SUSPENDED 的 App：名单内 → band 95；其余 → band 20（交 freezer）。"""
+    promoted = demoted = 0
+    if not protect_bids:
+        return promoted, demoted
+    entries = get_priority_list()
+    if not entries:
+        return promoted, demoted
+    for e in entries:
+        if e.pid <= 1:
+            continue
+        if not (e.state & kMemorystatusSuspended):
+            continue                    # 运行中 / 前台不动
+        if e.state & kMemorystatusFrozen:
+            continue                    # 已冻结的不动
+        bid = bid_for_pid(e.pid)
+        if not bid:
+            continue
+        if bid in protect_bids and e.priority < BAND_PROTECTED:
+            if set_band(e.pid, BAND_PROTECTED):
+                promoted += 1
+                logmsg("pid=%d %u->%d %s" % (e.pid, e.priority, BAND_PROTECTED, bid))
+        elif bid not in protect_bids and e.priority < BAND_FREEZER:
+            if set_band(e.pid, BAND_FREEZER):
+                demoted += 1
+                logmsg("pid=%d %u->%d %s" % (e.pid, e.priority, BAND_FREEZER, bid))
+    try:
+        with open(ALIVE_PATH, "w") as f:
+            f.write(str(int(time.time())))
+        chown_mobile(ALIVE_PATH)
+    except Exception:
+        pass
+    return promoted, demoted
+
+# ---------------------------------------------------------------------------
+# 状态 / 备份
+# ---------------------------------------------------------------------------
+
+
+def write_status(extra=None):
+    st = {"ts": time.time(), "machine": uname_info()[0], "osversion": uname_info()[1],
+          "daemon_pid": os.getpid()}
+    if extra:
+        st.update(extra)
+    try:
+        tmp = STATUS_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, STATUS_PATH)
+        chown_mobile(STATUS_PATH)
+    except Exception as e:
+        logmsg("status write failed: %s" % e)
+
+
+def write_backup(protect_bids):
+    try:
+        with open(BACKUP_PATH, "w") as f:
+            json.dump({"protect_bids": sorted(protect_bids), "ts": time.time()},
+                      f, indent=1)
+        chown_mobile(BACKUP_PATH)
+    except Exception as e:
+        logmsg("backup write failed: %s" % e)
+
+# ---------------------------------------------------------------------------
+# 报告 / 主流程
+# ---------------------------------------------------------------------------
+
+
+def build_probe_report(results, targets):
+    L = []
+    L.append("=" * 78)
+    L.append("SwapFix SE2 移植版  只读探测报告")
+    L.append("device: %s / %s   (目标: %s / %s)" % (uname_info() + (TARGET_MACHINE, TARGET_OSVERSION)))
+    L.append("=" * 78)
+
+    def row(k, cur, tgt, st, how):
+        return "%-24s cur=%-12s tgt=%-12s %-24s %s" % (k, cur, tgt, st, how or "")
+
+    for key, tkey, sysctl_name, leaf, dflt in NAMED_TARGETS:
+        r = results.get(key, {})
+        L.append(row(key, r.get("cur"), r.get("target"), r.get("status"), r.get("how")))
+    for key, tkey, sysctl_name, dflt in SYSCTL_ONLY_TARGETS:
+        r = results.get(key, {})
+        L.append(row(key, r.get("cur"), r.get("target"), r.get("status"), r.get("how")))
+    r = results.get("freeze_enabled", {})
+    L.append(row("freeze_enabled", r.get("cur"), 1, r.get("status"), r.get("how")))
+    r = results.get("swap_triple", {})
+    L.append(row("swap_triple",
+                 "(%s,%s,%s)" % (r.get("a"), r.get("b"), r.get("c")),
+                 "MAX/MAX 禁删", r.get("status"),
+                 "off=%s" % (hex(r.get("off")) if r.get("off") is not None else "-")))
+    r = results.get("swap_config", {})
+    L.append(row("swap_config", r.get("cur"), targets["swap_files_config"],
+                 r.get("status"),
+                 "off=%s disk_files=%s" % (hex(r.get("off")) if r.get("off") is not None else "-",
+                                           r.get("disk_files"))))
+    L.append("-" * 78)
+    for n in ("kern.memorystatus_freeze_count", "kern.memorystatus_thaw_count",
+              "kern.memorystatus_freeze_budget_pages_remaining"):
+        L.append("%-56s %s" % (n, sysctl_get_int(n)))
+    sw = sysctl_get_raw("vm.swapusage", 24)
+    if sw:
+        total, comp, used = struct.unpack("<QQQ", sw[:24])
+        L.append("vm.swapusage total=%dMB compressed=%dMB used=%dMB" %
+                 (total >> 20, comp >> 20, used >> 20))
+    L.append("=" * 78)
+    bad = [k for k, r in results.items()
+           if str(r.get("status", "")).startswith(("NOT_", "NO_SYSCTL", "ERROR", "ambiguous",
+                                                   "VERIFY", "KW_FAIL"))]
+    if bad:
+        L.append("存在问题: %s — 请把本报告发回，不要执行写入" % bad)
+    else:
+        L.append("全部定位并通过校验 — 可以执行应用（--apply-once 或守护模式）")
+    return "\n".join(L)
+
+
+def single_instance():
+    try:
+        pid = int(open(LOCK_PATH).read().strip() or 0)
+        if pid and pid != os.getpid():
+            try:
+                os.kill(pid, 0)
+                return False
+            except OSError:
+                pass
+        with open(LOCK_PATH, "w") as f:
+            f.write(str(os.getpid()))
+        return True
+    except Exception:
+        return True
+
+
+def main():
+    args = sys.argv[1:]
+    probe = "--probe" in args
+    apply_once = "--apply-once" in args
+    show_status = "--status" in args
+    reset_cache = "--reset-cache" in args
+    dry = "--dry-run" in args
+    force = "--force-device" in args
+    budget = DEFAULT_SCAN_BUDGET_MB
+    for a in args:
+        if a.startswith("--scan-budget-mb="):
+            try:
+                budget = int(a.split("=", 1)[1])
+            except ValueError:
+                pass
+
+    if reset_cache:
+        try:
+            os.remove(OFFSETS_PATH)
+            print("removed %s" % OFFSETS_PATH)
+        except Exception:
+            pass
+        return 0
+
+    if show_status:
+        for n in ["kern.memorystatus_swap_all_apps",
+                  "kern.memorystatus_freeze_private_shared_pages_ratio",
+                  "kern.memorystatus_freeze_max_candidate_band",
+                  "kern.memorystatus_freeze_min_processes",
+                  "kern.memorystatus_freeze_pages_min",
+                  "kern.memorystatus_freeze_pages_max",
+                  "kern.memorystatus_freeze_processes_max",
+                  "kern.memorystatus_max_freeze_demotions_daily",
+                  "kern.memorystatus_apps_idle_delay_time",
+                  "kern.memorystatus_sysprocs_idle_delay_time",
+                  "vm.freeze_enabled"]:
+            print("%-60s %s" % (n, sysctl_get_int(n)))
+        sw = sysctl_get_raw("vm.swapusage", 24)
+        if sw:
+            print("vm.swapusage: %s" % sw.hex())
+        try:
+            print(json.dumps(json.load(open(STATUS_PATH)), indent=1, ensure_ascii=False))
+        except Exception:
+            pass
+        return 0
+
+    if not single_instance():
+        print("another swapfixd is running (lock)")
+        return 0
+
+    machine, osversion = uname_info()
+    logmsg("main start jbroot=%s" % find_jbroot())
+    logmsg("device %s %s" % (machine, osversion))
+
+    device_ok = (machine == TARGET_MACHINE and osversion == TARGET_OSVERSION)
+    allow_write = device_ok or force or bool(load_prefs().get("allow_any_device"))
+    if probe:
+        allow_write = False
+    if not device_ok:
+        logmsg("unsupported device %s %s (target %s %s) — %s" %
+               (machine, osversion, TARGET_MACHINE, TARGET_OSVERSION,
+                "forced write" if allow_write else "scan-only，不写内核"))
+
+    jb = Jailbreak()
+    for attempt in range(5):
+        if jb.load():
+            break
+        logmsg("jailbreak init retry %d/5" % (attempt + 1))
+        time.sleep(10)
+    if jb.lib is None or not jb.base:
+        write_status({"error": "libjailbreak unavailable"})
+        logmsg("libjailbreak unavailable; exiting")
+        return 1
+
+    targets = load_targets()
+    ap = Applier(jb, allow_write=allow_write, dry_run=dry, scan_budget_mb=budget)
+    logmsg("prefs %s" % json.dumps(load_prefs(), default=str)[:300])
+    logmsg("targets %s" % json.dumps(targets, default=str)[:300])
+
+    if probe:
+        results = ap.apply_all(targets)
+        report = build_probe_report(results, targets)
+        print(report)
+        logmsg("\n" + report)
+        write_status({"mode": "probe", "results": results})
+        return 0
+
+    results = ap.apply_all(targets)
+    failed = [k for k, r in results.items()
+              if str(r.get("status", "")).startswith(
+                  ("NOT_", "NO_SYSCTL", "ERROR", "VERIFY", "KW_FAIL", "SYSCTL_FAIL"))]
+    ok = [k for k, r in results.items()
+          if str(r.get("status", "")).startswith(("APPLIED", "ALREADY"))]
+    partial = bool(failed) and bool(ok)
+    logmsg("apply done: %s failed=%s" % ("PARTIAL" if partial else ("OK" if not failed else "FAIL"), failed))
+    write_status({"mode": "daemon", "results": results, "partial": partial, "failed": failed})
+
+    if apply_once:
+        return 0 if not failed else 2
+
+    # ---- 保护循环 ----
+    protect_bids = set()
+    write_backup(protect_bids)
+    last_status = 0
+    while True:
+        try:
+            prefs = load_prefs()
+            mode = str(prefs.get("protect_mode", "hybrid")).lower()
+            if mode in ("off", "none", "0", "false"):
+                time.sleep(PROTECT_INTERVAL)
+                continue
+            bids = set(str(b) for b in (prefs.get("protect_bids") or []))
+            if bids != protect_bids:
+                protect_bids = bids
+                write_backup(protect_bids)
+                logmsg("protect list updated: %d apps" % len(bids))
+            if protect_bids:
+                pro, dem = protect_tick(protect_bids)
+                if time.time() - last_status > STATUS_INTERVAL:
+                    write_status({"mode": "daemon", "protect_apps": len(protect_bids),
+                                  "last_promoted": pro, "last_demoted": dem})
+                    last_status = time.time()
+        except KeyboardInterrupt:
+            return 0
+        except Exception as e:
+            logmsg("protect loop error: %s\n%s" % (e, traceback.format_exc()))
+        time.sleep(PROTECT_INTERVAL)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

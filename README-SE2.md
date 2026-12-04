@@ -1,0 +1,204 @@
+# SwapFix SE2 移植版 —— iPhone SE2 / iOS 17.3.1
+
+将 gavin 的 SwapFix 0.6.4（原适配 iPhone14,6 / iOS 16.1.1 / 20B101）移植到
+**iPhone SE2 (iPhone12,8) / iOS 17.3.1 (21D61) / Dopamine 3.x (rootless)**。
+
+| 产物 | 来源 | 说明 |
+|---|---|---|
+| `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb` | 本机打包（已生成，54 KB） | 纯 python3 版 daemon，零编译，装了 python3 即可用 |
+| 同名 deb（**含 `swapfixd.native`**） | **GitHub Actions 编译** | 原生 daemon，启动器自动优先使用；扫描快一个数量级 |
+
+> **v0.7.1 修复**：v0.7.0 把 `kern.osversion`（字符串 "21D61"）当整数读取，导致设备 gate 永不匹配、
+> daemon 一直处于"仅探测不写入"。v0.7.1 改为按字符串读取，并加了回归测试。**请勿再使用 0.7.0。**
+
+---
+
+## 一、用 GitHub 编译原生版（推荐流程）
+
+本机没有 iOS 工具链，原生 daemon 由 GitHub 的 macOS runner 编译。本目录就是一个可直接推送的仓库。
+
+1. **在 GitHub 新建一个空仓库**（不要勾选 README / .gitignore / License），例如 `swapfix-se2`。
+2. **打开你的代理**（本机 git 配置了 127.0.0.1 代理，当前未开），然后在本目录执行：
+   ```sh
+   cd /g/WorkBuddyCc/安装/swapfix-se2
+   sh tools/push-to-github.sh https://github.com/<你的用户名>/swapfix-se2.git
+   ```
+   脚本会自动 `git init`、提交、推送（没有全局 git 身份时会设置一个仓库内的本地身份）。
+   > 推送若提示输入密码：GitHub 已不接受账号密码，需在 Settings → Developer settings →
+   > Personal access tokens 生成一个 Token（勾选 `repo` 权限）作为密码。
+3. 推送后 GitHub 自动触发 **"Build native daemon"** 工作流（也可在 Actions 页面手动 Run workflow）：
+   - 安装 ldid/xz → 克隆 Theos + SDK（iPhoneOS16.5）→ 跑模拟内核测试 → 编译 →
+   - **自动校验**：Mach-O 头必须是 arm64e（`cffaedfe0c000001`）、`ldid -e` 必须含
+     `com.apple.private.memorystatus` → 用 `tools/build_deb.py --native` 打出完整 deb；
+   - 约 5–10 分钟。
+4. 打开该次运行页，在底部 **Artifacts** 下载 `swapfix-se2-native`，里面有：
+   - `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（原生 + python 兜底 + 设置界面）
+   - `swapfixd.native`、`swapfixd.native.entitlements.plist`
+5. 把 deb 传到设备安装（见第三节）。若 Actions 失败，把失败日志发回来即可继续修。
+
+> 没有代理/不想用 git：也可以在 GitHub 网页 "Add file → Upload files" 把本目录拖进去
+> （注意隐藏目录 `.github` 必须一起上传，否则不会触发 Actions）。
+
+---
+
+## 二、移植方式（与原版的差异）
+
+原版把内核偏移硬编码在 `swapfixd.native` 里，换机型就会写错地址导致 panic。
+本移植版按《SwapFix-移植指南》的推荐路线重写 daemon，**不含任何硬编码偏移**：
+
+| 项目 | 原版 0.6.4 | 本移植版 0.7.1 |
+|---|---|---|
+| 内核变量定位 | 硬编码偏移（仅 20B101） | 运行时动态定位 + 交叉校验 |
+| 设备 gate | iPhone14,6 / 20B101 | iPhone12,8 / 21D61（其他设备仅探测） |
+| daemon 实现 | 原生二进制（需编译） | python3 零编译 **+ 可选原生版**（同逻辑，CI 编译） |
+| 原生源码 | 不随包分发 | `native/`，并随 deb 附在 `/var/jb/usr/share/swapfix/src/` |
+| 设置界面 | 原版 UI bundle | 原样复用（纯 UI，无偏移，兼容 iOS 17） |
+| 偏移持久化 | 无 | `/var/mobile/swapfix.offsets.json`（两版互通，首次扫描后秒级启动） |
+
+### 动态定位原理（对应指南第四/附录节）
+
+1. **有 sysctl 名字的参数**（8 个 freeze/swap 变量）：`__TEXT,__cstring` 找 sysctl 叶子名字 →
+   单趟扫描数据段找指向它的 qword（低 48 位匹配，兼容 arm64e PAC）→ 按 xnu-10002 实测布局解析
+   `sysctl_oid`（`name@0x28 / arg1@0x18 / arg2@0x20`）→ `arg2==1` 即 EXPERIMENT_FACTOR，
+   实际变量 = `kread64(arg1)`（`experiment_spec.ptr` 在偏移 0，已在 XNU 源码核实）；否则直接用 `arg1`。
+   **每个候选地址必须满足 `kread32(addr) == sysctl 当前值`** 才采用；多个候选不一致 → 拒绝写入。
+2. **swap triple**（无 sysctl）：扫数据段找 `[a, 34a/10, 26a/10]`（a 为 2 的幂；兼容 17a/13a 变体）。
+3. **config 对**：在 triple ±0x2000 找相邻 `(config, files)`，`files == 磁盘 swapfile 数` 交叉校验。
+4. **写后复核**：每次内核写 → kread 读回 + sysctl 复核 → 不一致**立即回滚**并标记失败。
+5. **sysctl 优先**：能 `sysctl -w` 的先走用户态，失败才内核写。
+
+### 已按 XNU 10002.81.5（iOS 17.3.1 内核）核实的依据
+
+- `kern.memorystatus_swap_all_apps`：**RD**（必须内核写），arg1 直接指向变量；
+- freeze 系列 8 个 sysctl 全部存在（EXPERIMENT_FACTOR 注册，arg2==1）；
+- swap triple 公式：`threshold=1.7×MAX段数、minimum=1.3×MAX段数`（MAX=2×MIN 时即 34a/26a）；
+- 非 macOS 默认 `VM_MAX_SWAP_FILE_NUM=5`（与你设备的原值 5 一致）；
+- `memorystatus_control`：cmd 1 = GET_PRIORITY_LIST（24 字节 `memorystatus_priority_entry`）、
+  cmd 2 = SET_PRIORITY_PROPERTIES（pid 走参数，`{int32 priority; uint64 user_data}`）；
+- 越狱：Dopamine 3.0.13（2026-11）官方支持 A13 + iOS 17.3.1，libjailbreak 接口兼容。
+
+---
+
+## 三、安装步骤
+
+> 前置：Dopamine 3.0.13+（A13 + iOS 17.3.1 在官方支持列表）、SSH 或 NewTerm。
+
+1. **先装 python3**（Sileo → 搜索 `python3`，Procursus rootless 源）。
+   纯 python 版必须；原生版不依赖它，但 postinst 的签名步骤需要它存在才执行，建议都装。
+2. 把 deb 传到设备（AirDrop / scp / 文件 App）。
+3. 安装：
+   ```sh
+   dpkg -i /var/mobile/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb
+   ```
+   postinst 自动：写默认偏好（2GB swap）、给 python3 签 memorystatus entitlements、启动 LaunchDaemon。
+4. **先跑只读探测（强烈建议，指南要求）**：
+   ```sh
+   # 原生版存在就用原生（快），否则 python：
+   /var/jb/usr/local/bin/swapfixd --probe
+   ```
+   原生版几秒内出结果；python 版首次要扫内核（**1–10 分钟**，看日志进度）。
+   输出表格里全部 `LOCATED / ALREADY` 才算通过；出现 `NOT_FOUND / NOT_LOCATABLE`
+   就把完整输出发回来，**不要**继续写内核。
+
+> 注意：探测前最好先停掉后台 daemon，避免两者同时各扫一遍：
+> `launchctl bootout system/com.gavin.swapfixd`；探测完 `launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.gavin.swapfixd.plist`。
+
+## 四、验证清单（对照指南第八节）
+
+```sh
+sysctl vm.swapusage                                           # total ~2GB 且 used>0
+sysctl kern.memorystatus_swap_all_apps                        # 1
+sysctl kern.memorystatus_freeze_private_shared_pages_ratio   # 0
+sysctl kern.memorystatus_apps_idle_delay_time                # 0
+sysctl kern.memorystatus_sysprocs_idle_delay_time            # 0
+sysctl kern.memorystatus_freeze_pages_max                    # 2147483647
+sysctl kern.memorystatus_freeze_pages_min                    # 64
+sysctl kern.memorystatus_freeze_processes_max                # 32
+sysctl kern.memorystatus_max_freeze_demotions_daily           # 4
+sysctl kern.memorystatus_freeze_max_candidate_band           # 40
+sysctl kern.memorystatus_freeze_min_processes                # 0
+sysctl kern.memorystatus_freeze_count                         # >0 说明 freezer 在干活
+```
+
+再确认：
+
+- `cat /var/mobile/Library/Preferences/swapfix.status.json` —— `mode: daemon`，`failed: []`；
+- `tail -f /var/mobile/Library/Logs/swapfixd.log` —— 首行应是 `device iPhone12,8 21D61`；
+- 设置 → SwapFix：选容量、勾保护 App；
+- 重启手机 → 重新越狱 → daemon 自动重跑（RunAtLoad + KeepAlive）。
+
+## 五、目标值（swapfix.targets.json，可自行修改）
+
+| 参数 | 原值 | 目标 | 作用 |
+|---|---|---|---|
+| `swap_files_config` | 5 | **16**（2GB，设置里 swap_gb 覆盖） | swapfile 上限 |
+| `swapfile_reclaim_threshold_segs` | 870 | **UINT64_MAX** | 永不删 swapfile |
+| `swapfile_reclam_minimum_segs` | 665 | **UINT64_MAX** | 彻底不回收 |
+| `memorystatus_swap_all_apps` | 0 | **1** | iPad 式整 App 换出 |
+| `freeze_private_shared_pages_ratio` | 2 | **0** | 不因共享内存跳过冻结 |
+| `freeze_max_candidate_band` | 20 | **40** | 20/30/40 档都能被冻 |
+| `freeze_min_processes` | 4 | **0** | 有挂起就能开始冻 |
+| `freeze_pages_min` | 256 | **64** | 小 App 也值得冻 |
+| `freeze_pages_max` | 默认小 | **INT_MAX** | 单进程冻结页数拉满 |
+| `freeze_processes_max` | 20/48 | **32** | 最多同时冻 32 个 |
+| `max_freeze_demotions_daily` | 4 | **4**（保持默认） | 每日解除冻结上限 |
+| `freeze_budget_pages_remaining` | 动态 | **不写** | 内核会重算（指南第十节） |
+| `apps_idle_delay_time` / `sysprocs_idle_delay_time` | - | **0** | 切后台立刻 idle |
+| band 保护 | - | 名单→95，其余→20 | 设置里勾选的 App 受保护 |
+
+保护逻辑沿用原版：只动 **SUSPENDED** 的 App（运行中/前台/已冻结不动），
+名单内抬到 band 95（防 freezer/jetsam），其余抬到 band 20（交给 freezer）。
+
+## 六、故障排查
+
+| 症状 | 处理 |
+|---|---|
+| `python3 not found` | Sileo 装 python3，然后 `launchctl kickstart -k system/com.gavin.swapfixd` |
+| band 保护不生效（log 里 set_band 失败/EPERM） | python 版需手动重签：`/var/jb/usr/bin/ldid -S/var/jb/usr/local/etc/py3m.ent.plist $(readlink -f /var/jb/usr/bin/python3)`；原生版自带 entitlements 不需要 |
+| Actions 编译失败 | 把失败步骤的日志发回来。源码已逐行审查但未在本机编译过 |
+| `libjailbreak load failed` | 确认越狱已启用（Dopamine 点开）；daemon 会自动重试 5 次 |
+| probe 出现 `NOT_FOUND` / `NOT_LOCATABLE` | 不要写入；把输出发回。可试 `--reset-cache` 后重扫 |
+| `unsupported device` | 检查日志首行是否 `iPhone12,8 21D61`；确认无误可 `--force-device`（自担风险） |
+| 想缩容 swap | 必须重启手机，注销不够（指南第十节） |
+| 换了 iOS 版本 | 先 `--probe` 确认全部 LOCATED，再让 daemon 写 |
+
+## 七、仓库结构与 deb 内容
+
+```
+swapfix-se2/                          # = GitHub 仓库根目录
+├── .github/workflows/build-native.yml   # CI：编译 + 校验 + 打包
+├── native/{swapfixd.m, Makefile, ent.plist}   # Theos 工程（原生 daemon 源码）
+├── stage/var/jb/...                  # deb 载荷（launchd plist、UI bundle、python daemon、配置）
+├── control / postinst / prerm        # dpkg 元数据
+├── tools/build_deb.py                # 纯 Python deb 打包器（--native 并入原生二进制）
+├── tools/test_mock.py                # 模拟内核内存的定位算法测试（CI 也跑）
+└── tools/push-to-github.sh           # 一键推送脚本
+```
+
+安装到设备后：
+
+```
+/var/jb/Library/LaunchDaemons/com.gavin.swapfixd.plist          # RunAtLoad+KeepAlive
+/var/jb/Library/PreferenceBundles/SwapFix.bundle/              # 原版设置界面（复用）
+/var/jb/Library/PreferenceLoader/Preferences/SwapFix.plist
+/var/jb/usr/local/bin/swapfixd                                  # 启动器（原生优先，python 兜底）
+/var/jb/usr/local/bin/swapfixd.native                           # 原生 daemon（仅 CI 构建版含）
+/var/jb/usr/local/bin/swapfixd.py                               # python daemon
+/var/jb/usr/local/etc/py3m.ent.plist / swapfix.targets.json
+/var/jb/usr/share/swapfix/README.txt + src/                    # 设备端说明 + 源码
+```
+
+## 八、卸载与回滚
+
+- Sileo 卸载或 `dpkg -r com.gavin.swapfix`（prerm 停 daemon）；
+- 内核参数在**重启/重新越狱后自动恢复出厂**（写入仅存在于内存）；
+- 偏好与日志保留在 `/var/mobile/`，可手动清理。
+
+## 九、诚实声明
+
+- deb 结构已自校验（ar/tar/权限/属主/字节比对/模拟解包）；扫描定位算法用**模拟内核内存**
+  完整测试通过（PAC 掩码、EXPERIMENT_FACTOR 解引用、字符串/triple 陷阱、config 交叉校验、
+  设备 gate 回归）。
+- **未在真实设备上验证**——首次务必先 `--probe`，全部 LOCATED 再放行写入。
+- **原生版源码未经本机编译**（Windows 无 iOS SDK）：已逐行审查并修正多处问题，
+  由 GitHub Actions 做真实编译 + 签名 + 二进制校验；若 CI 报编译错误，把日志发回来即可。

@@ -1,0 +1,23 @@
+{
+  "_说明": "SwapFix SE2 移植版目标值。改完无需重装，重启 swapfixd（launchctl kickstart -k system/com.gavin.swapfixd）即可生效。swap_files_config 会被设置里的 swap_gb 覆盖（GB×8：640MB=5/1GB=8/2GB=16/4GB=32）。",
+  "_设备": "iPhone SE2 (iPhone12,8) / iOS 17.3.1 (21D61) / 3GB RAM",
+
+  "swap_files_config": 16,
+  "swap_reclaim_threshold": 18446744073709551615,
+  "swap_reclaim_minimum": 18446744073709551615,
+
+  "swap_all_apps": 1,
+
+  "freeze_private_shared_pages_ratio": 0,
+  "freeze_max_candidate_band": 40,
+  "freeze_min_processes": 0,
+  "freeze_pages_min": 64,
+  "freeze_pages_max": 2147483647,
+  "freeze_processes_max": 32,
+  "max_freeze_demotions_daily": 4,
+
+  "apps_idle_delay_time": 0,
+  "sysprocs_idle_delay_time": 0,
+
+  "_not_set": "freeze_budget_pages_remaining 故意不设置：内核会重算，写了也会被覆盖（见移植指南第十节）"
+}
