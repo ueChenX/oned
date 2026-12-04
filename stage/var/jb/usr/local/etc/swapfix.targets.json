@@ -3,6 +3,8 @@
   "_设备": "iPhone SE2 (iPhone12,8) / iOS 17.3.1 (21D61) / 3GB RAM",
 
   "swap_files_config": 16,
+  "_swap_prewarm": "扩容后临时抬高 hiwater_segs 触发内核立刻创建 swapfile 到上限；内核依赖按需分配，不预热的话 vm.swapusage 的'总容量'只反映已实际创建的部分",
+  "swap_prewarm": true,
   "swap_reclaim_threshold": 18446744073709551615,
   "swap_reclaim_minimum": 18446744073709551615,
 

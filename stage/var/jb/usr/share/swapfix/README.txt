@@ -28,7 +28,16 @@ SwapFix (SE2 / iOS 17.3.1 移植版) v0.7.1
    sysctl kern.memorystatus_swap_all_apps            -> 1
    sysctl kern.memorystatus_freeze_max_candidate_band -> 40
    sysctl kern.memorystatus_freeze_pages_max          -> 2147483647
-   sysctl vm.swapusage                                -> total ~2GB
+   sysctl vm.swapusage                                -> total ~2GB（见下方说明）
+
+swap 容量预热:
+- vm.swapusage 的"总"是内核【实际已创建】的 swapfile 容量；config=16 只是上限。
+  内核按需创建（空闲段 < hiwater），所以改上限不会立刻分配满。
+- swapfix.targets.json 的 swap_prewarm=true（默认）会在扩容后临时抬高
+  hiwater_segs 触发内核把 swapfile 补到 16 个，再恢复原值（最多等 90 秒）。
+- 结果看 /var/mobile/Library/Preferences/swapfix.status.json
+  的 results.swap_config.prewarm（status/end_files/restore）。
+- 不想要预热就改成 swap_prewarm=false，退回纯按需分配（可省磁盘）。
 
 注意:
 - 缩容 swap（4GB->2GB 等）必须重启手机，注销不够;

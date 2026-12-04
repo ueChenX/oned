@@ -670,6 +670,50 @@ static BOOL apply_swap(NSMutableDictionary *results)
         if (p_kwrite32(cfg, (uint32_t)tgtCfg) && (int)p_kread32(cfg) == tgtCfg) crec[@"status"] = @"APPLIED";
         else { p_kwrite32(cfg, (uint32_t)cur); crec[@"status"] = @"VERIFY_FAIL_ROLLED_BACK"; }
     }
+    // 预热：config 是上限，vm.swapusage 只统计已实际创建的文件。
+    // 临时把 hiwater_segs(triple[0]) 抬到 UINT64_MAX 触发内核 create thread 补文件到上限，
+    // 之后恢复原值。vm_num_swap_files(cfg+4) 由内核维护，绝不写。
+    id pv = g_targets[@"swap_prewarm"];
+    BOOL wantPrewarm = (!pv || [pv boolValue]);
+    if (wantPrewarm && g_allowWrite && !g_dryRun &&
+        ([crec[@"status"] isEqual:@"APPLIED"] || [crec[@"status"] isEqual:@"ALREADY"]) &&
+        tgtCfg > cur) {
+        NSMutableDictionary *pr = [NSMutableDictionary dictionary];
+        crec[@"prewarm"] = pr;
+        uint64_t hiwAddr = triple;
+        uint64_t filesAddr = cfg + 4;
+        uint64_t origHiw = p_kread64(hiwAddr);
+        int startFiles = (int)p_kread32(filesAddr);
+        pr[@"start_files"] = @(startFiles);
+        pr[@"target"] = @(tgtCfg);
+        @try {
+            if (startFiles >= tgtCfg || disk >= tgtCfg) {
+                pr[@"status"] = @"ALREADY";
+            } else if (!p_kwrite64(hiwAddr, U64_MAX_) || p_kread64(hiwAddr) != U64_MAX_) {
+                pr[@"status"] = @"KW_FAIL_HIWATER";
+            } else {
+                logmsg(@"prewarm: hiwater -> UINT64_MAX, waiting files %d -> %d", startFiles, tgtCfg);
+                NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:90];
+                int last = -1;
+                while ([deadline timeIntervalSinceNow] > 0) {
+                    [NSThread sleepForTimeInterval:2];
+                    int n = (int)p_kread32(filesAddr);
+                    if (n != last) { logmsg(@"prewarm: files=%d", n); last = n; }
+                    if (n >= tgtCfg) break;
+                }
+                int endFiles = (int)p_kread32(filesAddr);
+                pr[@"status"] = endFiles >= tgtCfg ? @"OK" : @"TIMEOUT";
+                pr[@"end_files"] = @(endFiles);
+                logmsg(@"prewarm done: %@ files=%d", pr[@"status"], endFiles);
+            }
+        } @catch (NSException *e) {
+            pr[@"status"] = @"ERROR";
+        } @finally {
+            BOOL restored = p_kwrite64(hiwAddr, origHiw) && p_kread64(hiwAddr) == origHiw;
+            pr[@"restore"] = restored ? @"OK" : @"FAIL";
+            if (!restored) logmsg(@"prewarm: WARN failed to restore hiwater 0x%llx", origHiw);
+        }
+    }
     return YES;
 }
 

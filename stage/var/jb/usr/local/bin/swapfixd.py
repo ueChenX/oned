@@ -64,6 +64,13 @@ MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES = 2
 BAND_PROTECTED = 95   # 保护 App：抬到 95，jetsam 基本杀不到
 BAND_FREEZER = 20     # 未保护 App：抬到 aging band 20，交给 freezer
 
+# swap 预热：config 只是上限，内核按需创建 swapfile（空闲段 < hiwater_segs 才创建）。
+# 想让设定的容量立刻可用，就临时把 hiwater 抬到极大值触发 VM_SWAP_SHOULD_CREATE，
+# 等内核把 swapfile 数补到 config 上限后恢复原值。vm_num_swap_files 由内核维护，绝不写。
+PREWARM_HIWATER = UINT64_MAX
+PREWARM_TIMEOUT_SEC = 90
+PREWARM_POLL_SEC = 2
+
 # 文件路径（与原版 0.6.4 保持一致，UI/文档零改动）
 PREFS_PLIST = "/var/mobile/Library/Preferences/com.gavin.swapfix.plist"
 LOG_PATH = "/var/mobile/Library/Logs/swapfixd.log"
@@ -868,6 +875,68 @@ class Applier:
 
     # ---- swap triple + config ----
 
+    # ---- swap 预热：让设定的容量立刻真正分配出来 ----
+
+    def prewarm_swap(self, taddr, cfg, target_files, rec):
+        """config 是上限，不是实际分配。XNU 只在空闲段 < hiwater_segs 时创建
+        swapfile（VM_SWAP_SHOULD_CREATE）。临时把 hiwater 抬到极大值，触发内核
+        create thread 循环创建 swapfile 直到 vm_num_swap_files == config，
+        然后恢复原 hiwater。vm_num_swap_files 由内核维护，绝不写。
+        """
+        hiw_addr = taddr              # triple[0] = vm_swapfile_hiwater_segs
+        files_addr = cfg + 4          # vm_num_swap_files（内核计数）
+        orig_hiw = self.jb.kread64(hiw_addr)
+        try:
+            cur_files = self.jb.kread32(files_addr)
+            disk = count_swapfiles()
+            start = time.time()
+            rec["prewarm"] = {"start_files": cur_files, "start_disk": disk,
+                              "target": target_files, "timeout": PREWARM_TIMEOUT_SEC}
+            # 已经达标（内核计数或磁盘文件数任一达标即可）
+            if cur_files >= target_files or disk >= target_files:
+                rec["prewarm"]["status"] = "ALREADY"
+                return
+            if not self.jb.kwrite64(hiw_addr, PREWARM_HIWATER):
+                rec["prewarm"]["status"] = "KW_FAIL_HIWATER"
+                return
+            if self.jb.kread64(hiw_addr) != PREWARM_HIWATER:
+                rec["prewarm"]["status"] = "VERIFY_FAIL_HIWATER"
+                return
+            logmsg("prewarm: hiwater -> UINT64_MAX, waiting files %d -> %d" %
+                   (cur_files, target_files))
+            last = -1
+            while time.time() - start < PREWARM_TIMEOUT_SEC:
+                time.sleep(PREWARM_POLL_SEC)
+                n = self.jb.kread32(files_addr)
+                d = count_swapfiles()
+                if n != last:
+                    logmsg("prewarm: files=%d disk=%d (%.0fs)" %
+                           (n, d, time.time() - start))
+                    last = n
+                if n >= target_files:
+                    break
+            final_n = self.jb.kread32(files_addr)
+            final_d = count_swapfiles()
+            rec["prewarm"].update(status="OK" if final_n >= target_files else "TIMEOUT",
+                                  end_files=final_n, end_disk=final_d,
+                                  elapsed=round(time.time() - start, 1))
+            logmsg("prewarm done: status=%s files=%d disk=%d" %
+                   (rec["prewarm"]["status"], final_n, final_d))
+        except Exception as e:
+            rec["prewarm"] = {"status": "ERROR", "err": str(e)}
+            logmsg("prewarm error: %s" % e)
+        finally:
+            # 无论成功失败都恢复 hiwater（原值），并读回校验
+            try:
+                if not self.jb.kwrite64(hiw_addr, orig_hiw) or \
+                        self.jb.kread64(hiw_addr) != orig_hiw:
+                    logmsg("prewarm: WARN failed to restore hiwater 0x%x" % orig_hiw)
+                    rec.setdefault("prewarm", {})["restore"] = "FAIL"
+                else:
+                    rec.setdefault("prewarm", {})["restore"] = "OK"
+            except Exception:
+                rec.setdefault("prewarm", {})["restore"] = "ERROR"
+
     def apply_swap(self, targets):
         disk = count_swapfiles()
         rec = {"disk_files": disk}
@@ -964,6 +1033,14 @@ class Applier:
             else:
                 self.jb.kwrite32(cfg, cur)
                 crec["status"] = "VERIFY_FAIL_ROLLED_BACK"
+        # 扩容后主动预热：让新上限立刻变成实际可分配的容量
+        if targets.get("swap_prewarm", True) and self.allow_write and not self.dry_run \
+                and crec.get("status") in ("APPLIED", "ALREADY") and tgt > cur:
+            try:
+                self.prewarm_swap(triple[0], cfg, tgt, crec)
+            except Exception as e:
+                crec["prewarm"] = {"status": "ERROR", "err": str(e)}
+                logmsg("prewarm outer error: %s" % e)
         return ok_any
 
     # ---- 总入口 ----
@@ -1224,6 +1301,15 @@ def build_probe_report(results, targets):
         total, comp, used = struct.unpack("<QQQ", sw[:24])
         L.append("vm.swapusage total=%dMB compressed=%dMB used=%dMB" %
                  (total >> 20, comp >> 20, used >> 20))
+    cap = targets["swap_files_config"]
+    L.append("swap 上限: %d 文件 ≈ %dMB (config)；"
+             "vm.swapusage 的 total 只统计已实际创建的文件，"
+             "扩容后由 prewarm 触发内核补齐" % (cap, cap * 128))
+    pr = results.get("swap_config", {}).get("prewarm")
+    if pr:
+        L.append("swap prewarm: %s  files %s -> %s  disk %s -> %s  restore=%s" %
+                 (pr.get("status"), pr.get("start_files"), pr.get("end_files"),
+                  pr.get("start_disk"), pr.get("end_disk"), pr.get("restore")))
     L.append("=" * 78)
     bad = [k for k, r in results.items()
            if str(r.get("status", "")).startswith(("NOT_", "NO_SYSCTL", "ERROR", "ambiguous",

@@ -173,7 +173,42 @@ sysctl kern.memorystatus_freeze_count                         # >0 说明 freeze
 | probe 出现 `NOT_FOUND` / `NOT_LOCATABLE` | 不要写入；把输出发回。可试 `--reset-cache` 后重扫 |
 | `unsupported device` | 检查日志首行是否 `iPhone12,8 21D61`；确认无误可 `--force-device`（自担风险） |
 | 想缩容 swap | 必须重启手机，注销不够（指南第十节） |
+| 设了 2GB 但 `vm.swapusage` total 仍是几百 M | 见下方"swap 容量预热"说明 |
 | 换了 iOS 版本 | 先 `--probe` 确认全部 LOCATED，再让 daemon 写 |
+
+## 六·五、swap 容量预热（"设了 2GB 但总容量只有几百 M"）
+
+这不是参数没写进去，而是 **XNU 的按需分配**：
+
+```c
+// vm_compressor_backing_store.c
+total_space = vm_swapfile_total_segs_alloced * compressed_swap_chunk_size;  // vm.swapusage 的 total
+max_configured = vm_num_swap_files_config * MAX_SWAP_FILE_SIZE;            // 你设的 2GB 上限
+```
+
+`vm.swapusage`（设置界面那行"总 XXX M"）统计的是**内核实际已创建**的 swapfile；
+内核只在空闲段低于 `vm_swapfile_hiwater_segs`（默认 256）时才创建新的 swapfile
+（`VM_SWAP_SHOULD_CREATE`）。所以把上限改成 16（2GB）并不会立刻分配满。
+
+**本版修复**：`swapfix.targets.json` 里新增 `swap_prewarm: true`（默认开）。扩容时 daemon 会：
+
+1. 写入 `vm_num_swap_files_config = 16`；
+2. 临时把 `vm_swapfile_hiwater_segs` 写成 `UINT64_MAX` → 内核 create thread 循环创建
+   swapfile，直到 `vm_num_swap_files == config`（内核自己维护这个计数，**我们不写**）；
+3. 轮询等待（最多 90 秒）后**恢复原 hiwater 值**并读回校验；
+4. 结果记入 `swapfix.status.json` 的 `results.swap_config.prewarm`：
+   `start_files / end_files / status(OK|TIMEOUT) / restore(OK|FAIL)`。
+
+注意：
+- 预热期间可能占用最多 2GB 磁盘（这正是设定的容量）；
+- 因为 reclaim 阈值已是 `UINT64_MAX`（禁删），创建出来的 swapfile 不会被 GC 删掉；
+- 缩容仍需重启；`swap_prewarm: false` 可关闭该行为，退回纯按需分配。
+
+诊断命令：
+
+```sh
+/var/jb/usr/local/bin/swapfixd --status     # 看 vm.swapusage 与 status.json 里的 prewarm 结果
+```
 
 ## 七、仓库结构与 deb 内容
 
