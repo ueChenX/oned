@@ -26,6 +26,17 @@
    脚本会自动 `git init`、提交、推送（没有全局 git 身份时会设置一个仓库内的本地身份）。
    > 推送若提示输入密码：GitHub 已不接受账号密码，需在 Settings → Developer settings →
    > Personal access tokens 生成一个 Token（勾选 `repo` 权限）作为密码。
+   >
+   > **Fine-grained token（`github_pat_` 开头）权限清单**（Settings → Developer settings →
+   > Fine-grained tokens，权限可原地修改，不必重新生成）：
+   > - Repository access：**All repositories**（或先建好仓库再勾选该仓库）
+   > - Administration: Read and write（建仓库）
+   > - Contents: Read and write（推送代码）
+   > - Workflows: Read and write（推送 `.github/workflows/*.yml`）
+   > - Actions: Read（查看构建状态/日志/下载产物）
+   >
+   > 少任何一项都会被拒：建仓库报 `403 Resource not accessible by personal access token`，
+   > 推 workflow 报 `refusing to allow ... without workflows permission`。
 3. 推送后 GitHub 自动触发 **"Build native daemon"** 工作流（也可在 Actions 页面手动 Run workflow）：
    - 安装 ldid/xz → 克隆 Theos + SDK（iPhoneOS16.5）→ 跑模拟内核测试 → 编译 →
    - **自动校验**：Mach-O 头必须是 arm64e（`cffaedfe0c000001`）、`ldid -e` 必须含
