@@ -28,7 +28,7 @@
 			<key>cell</key>
 			<string>PSListItemsCell</string>
 			<key>label</key>
-			<string>Swap 容量</string>
+			<string>Swap 容量上限</string>
 			<key>defaults</key>
 			<string>com.swapfix</string>
 			<key>key</key>
@@ -68,7 +68,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>改动保存后会自动触发守护进程重新应用（LaunchDaemon 监听偏好文件）。状态可在终端运行 swapfix status 查看；缩容需重启才真正释放 swapfile。保护列表当前仅记录，实际 band 保护待验证。</string>
+			<string>上限是允许创建的最大 swapfile 总量；实际文件由内核按内存压力逐个创建（每个 128MB）。改动保存后约 2 秒自动应用；缩容需重启才释放已建文件。保护列表当前仅记录。</string>
 		</dict>
 	</array>
 </dict>
