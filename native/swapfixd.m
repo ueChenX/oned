@@ -12,15 +12,22 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <glob.h>
-#include <libproc.h>
 #include <limits.h>
 #include <mach-o/loader.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/param.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+
+// iOS SDK 不提供 libproc.h（仅 macOS SDK 有）；符号本身由 libSystem 导出，自行声明即可。
+int proc_listallpids(void *buffer, int buffersize);
+int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+#ifndef PROC_PIDPATHINFO_MAXSIZE
+#define PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN)
+#endif
 
 // ---------------- 常量 ----------------
 
@@ -773,8 +780,10 @@ int main(int argc, char **argv)
         }
         logmsg(@"main start jbroot=%@", find_jbroot());
 
-        NSString *machine = sysctl_get_str("hw.machine") ?: @"";
-        NSString *osv = sysctl_get_str("kern.osversion") ?: @"";
+        NSString *machine = sysctl_get_str("hw.machine");
+        NSString *osv = sysctl_get_str("kern.osversion");
+        if (!machine) machine = @"";
+        if (!osv) osv = @"";
         logmsg(@"device %@ %@", machine, osv);
 
         BOOL device_ok = [machine isEqualToString:TARGET_MACHINE] && [osv isEqualToString:TARGET_OSVERSION];
