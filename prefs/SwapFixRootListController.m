@@ -1,12 +1,13 @@
-/* SwapFix 偏好面板控制器（诊断版）。
-   同时尝试：加载 Root.plist + 追加状态行 + 追加一个“诊断”行。
-   用来判断是类没被使用、还是 Root.plist 加载失败。 */
+/* SwapFix 偏好面板控制器（最终尝试版）。
+   用更底层的 +preferenceSpecifierNamed:... 创建 group（避免 groupSpecifierWithName 在新系统上返回 nil），
+   并在 -init 里往 Preferences 自己的偏好写一个标记，方便确认类是否被实例化。 */
 
 #ifndef nil
 #define nil ((id)0)
 #endif
 
 @interface NSObject
+- (id)init;
 @end
 
 @interface NSString : NSObject
@@ -16,6 +17,7 @@
 @interface NSUserDefaults : NSObject
 + (id)standardUserDefaults;
 - (id)objectForKey:(id)key;
+- (void)setObject:(id)obj forKey:(id)key;
 @end
 
 @interface NSMutableArray : NSObject
@@ -26,6 +28,8 @@
 @end
 
 @interface PSSpecifier : NSObject
++ (id)preferenceSpecifierNamed:(id)name target:(id)target set:(SEL)set get:(SEL)get
+                        detail:(Class)detail cell:(long)cell edit:(Class)edit;
 + (id)groupSpecifierWithName:(id)name;
 - (void)setProperty:(id)value forKey:(id)key;
 @end
@@ -38,6 +42,21 @@
 @end
 
 @implementation SwapFixRootListController
+
+- (id)init
+{
+    self = [super init];
+    if (self != nil) {
+        [[NSUserDefaults standardUserDefaults] setObject:@"1" forKey:@"swapfix_panel_init"];
+    }
+    return self;
+}
+
+static id SFGroup(id title)
+{
+    return [PSSpecifier preferenceSpecifierNamed:title target:nil set:0 get:0
+                                          detail:nil cell:0 edit:nil];
+}
 
 - (id)specifiers
 {
@@ -57,17 +76,17 @@
 
     id title = [NSString stringWithFormat:@"Swap 容量上限 %@ MB", cap];
     id footer = [NSString stringWithFormat:@"实际已创建 %@ MB · 已用 %@", created, used];
-    id group = [PSSpecifier groupSpecifierWithName:title];
+    id group = SFGroup(title);
     if (group != nil) {
         [group setProperty:footer forKey:@"footerText"];
         [specs addObject:group];
     }
 
-    id diag = [PSSpecifier groupSpecifierWithName:@"诊断"];
+    id diag = SFGroup(@"诊断");
     if (diag != nil) {
         id msg = (loaded == nil)
-            ? @"控制器已加载，但 loadSpecifiersFromPlistName 返回空（Root.plist 没找到）"
-            : @"控制器已加载，Root.plist 也读到了";
+            ? @"Root.plist 没读到，但控制器已工作"
+            : @"Root.plist 已读到，控制器正常";
         [diag setProperty:msg forKey:@"footerText"];
         [specs addObject:diag];
     }
