@@ -21,7 +21,8 @@ jobs:
   build-native:
     name: Compile swapfixd.native (arm64e, signed)
     runs-on: macos-latest
-    timeout-minutes: 30
+    # 排队等 runner 的时间也算在这里：上一次 15 分钟没分到机器就被判 cancelled。
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4
