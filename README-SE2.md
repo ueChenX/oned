@@ -5,10 +5,20 @@
 
 | 产物 | 位置 | 说明 |
 |---|---|---|
-| **带原生版的 deb（推荐）** | `dist/com.gavin.swapfix_0.7.2_iphoneos-arm64e.deb`（CI 产出） | 原生 daemon + python 兜底 + 设置界面，启动器自动优先用原生版；含 swap 预热 |
-| `swapfixd.native` | `dist/swapfixd.native`（arm64e + ldid 签名） | 单独取出的原生二进制，工程里 `native/swapfixd.m` 是它的源码 |
+| **带原生版的 deb（推荐）** | `dist/com.gavin.swapfix_0.7.2_iphoneos-arm64e.deb`（83 KB，CI 产出） | 原生 daemon + python 兜底 + 设置界面；启动器只在 native 版本号与 deb 一致时才用原生版 |
+| `swapfixd.native` | `dist/swapfixd.native`（87 KB，arm64e + ldid 签名） | 单独取出的原生二进制，工程里 `native/swapfixd.m` 是它的源码 |
 | `swapfixd.native.entitlements.plist` | `dist/` | 签名时使用的权限清单 |
-| 纯 python 版 deb | 项目根目录 `com.gavin.swapfix_0.7.2_iphoneos-arm64e.deb` | 本机打包、零编译，可作兜底/对比；同样含 swap 预热 |
+| 纯 python 版 deb | 项目根目录 `com.gavin.swapfix_0.7.2_iphoneos-arm64e.deb`（64 KB） | 本机打包、零编译，可作兜底/对比；同样含 swap 预热 |
+
+- CI 运行：[Build native daemon（成功）](https://github.com/ueChenX/oned/actions/runs/47410422892)
+- 二进制校验（由 CI 强制，任一不符即失败）：Mach-O 头 12 字节必须是
+  `cffaedfe0c00000102000080`（arm64e，**不是普通 arm64**）；`ldid -e` 必须含
+  `com.apple.private.memorystatus` 与 `com.apple.private.jetsam.modify-priority`。
+  本地复核：`cpusub=0x80000002`、native sha256 `8ad510a139106853…`、
+  deb 内二进制与产物字节一致（36 个 ar/tar 成员）。
+- 关于 runner：macOS 池在高峰时段会"排队满 15 分钟即被取消"，所以工作流用
+  `macos-14` + `macos-latest` 双镜像并行，任一成功即可。ubuntu 交叉编译路线试过并放弃
+  （Ubuntu 源无 ldid，且上游 clang/lld 对 arm64e Mach-O 支持不可靠）。
 
 ## v0.7.2：修复"设置看起来成功、实际完全没生效"
 
