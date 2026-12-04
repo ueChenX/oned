@@ -1,4 +1,4 @@
-name: build-swapfix-prefs
+﻿name: build-swapfix-prefs
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -37,3 +37,4 @@ jobs:
         with:
           name: SwapFix.bundle
           path: out/SwapFix.bundle
+
