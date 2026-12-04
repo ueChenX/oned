@@ -15,40 +15,35 @@
 
 ## 一、用 GitHub 编译原生版（推荐流程）
 
-本机没有 iOS 工具链，原生 daemon 由 GitHub 的 macOS runner 编译。本目录就是一个可直接推送的仓库。
+本机没有 iOS 工具链，原生 daemon 由 GitHub 的 macOS runner 编译。
+**当前仓库位置：`ueChenX/oned` 的 `swapfix-se2` 分支**（独立分支，不影响 oned 的 main 与原有文件）。
 
-1. **在 GitHub 新建一个空仓库**（不要勾选 README / .gitignore / License），例如 `swapfix-se2`。
-2. **打开你的代理**（本机 git 配置了 127.0.0.1 代理，当前未开），然后在本目录执行：
-   ```sh
-   cd /g/WorkBuddyCc/安装/swapfix-se2
-   sh tools/push-to-github.sh https://github.com/<你的用户名>/swapfix-se2.git
-   ```
-   脚本会自动 `git init`、提交、推送（没有全局 git 身份时会设置一个仓库内的本地身份）。
-   > 推送若提示输入密码：GitHub 已不接受账号密码，需在 Settings → Developer settings →
-   > Personal access tokens 生成一个 Token（勾选 `repo` 权限）作为密码。
-   >
-   > **Fine-grained token（`github_pat_` 开头）权限清单**（Settings → Developer settings →
-   > Fine-grained tokens，权限可原地修改，不必重新生成）：
-   > - Repository access：**All repositories**（或先建好仓库再勾选该仓库）
-   > - Administration: Read and write（建仓库）
-   > - Contents: Read and write（推送代码）
-   > - Workflows: Read and write（推送 `.github/workflows/*.yml`）
-   > - Actions: Read（查看构建状态/日志/下载产物）
-   >
-   > 少任何一项都会被拒：建仓库报 `403 Resource not accessible by personal access token`，
-   > 推 workflow 报 `refusing to allow ... without workflows permission`。
-3. 推送后 GitHub 自动触发 **"Build native daemon"** 工作流（也可在 Actions 页面手动 Run workflow）：
-   - 安装 ldid/xz → 克隆 Theos + SDK（iPhoneOS16.5）→ 跑模拟内核测试 → 编译 →
-   - **自动校验**：Mach-O 头必须是 arm64e（`cffaedfe0c000001`）、`ldid -e` 必须含
-     `com.apple.private.memorystatus` → 用 `tools/build_deb.py --native` 打出完整 deb；
-   - 约 5–10 分钟。
-4. 打开该次运行页，在底部 **Artifacts** 下载 `swapfix-se2-native`，里面有：
-   - `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（原生 + python 兜底 + 设置界面）
-   - `swapfixd.native`、`swapfixd.native.entitlements.plist`
-5. 把 deb 传到设备安装（见第三节）。若 Actions 失败，把失败日志发回来即可继续修。
+- 任何一次推送到含 `.github/workflows/build-native.yml` 的分支，都会触发 **"Build native daemon"**：
+  - 安装 ldid/xz → 缓存/克隆 Theos + SDK（iPhoneOS16.5）→ 跑模拟内核测试 → 编译 →
+  - **自动校验**：Mach-O 头必须是 arm64e（`cffaedfe0c000001`）、`ldid -e` 必须含
+    `com.apple.private.memorystatus` → 用 `tools/build_deb.py --native` 打出完整 deb；
+  - 也可在 Actions 页面手动 Run workflow。
+- 打开该次运行页，在底部 **Artifacts** 下载 `swapfix-se2-native`，里面有：
+  - `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（原生 + python 兜底 + 设置界面）
+  - `swapfixd.native`、`swapfixd.native.entitlements.plist`
 
-> 没有代理/不想用 git：也可以在 GitHub 网页 "Add file → Upload files" 把本目录拖进去
-> （注意隐藏目录 `.github` 必须一起上传，否则不会触发 Actions）。
+本地目录已是 git 仓库，之后改了代码只需：
+
+```sh
+cd /g/WorkBuddyCc/安装/swapfix-se2
+git add -A && git commit -m "..."
+git -c http.https://github.com.proxy= push        # 绕开本机失效的 7890 代理
+```
+
+> Fine-grained token（`github_pat_` 开头）推送所需的权限（Settings → Developer settings →
+> Fine-grained tokens，权限可原地修改，不必重新生成）：
+> - Repository access：包含目标仓库
+> - Contents: Read and write（推送代码）
+> - Workflows: Read and write（推送 `.github/workflows/*.yml`，否则被拒）
+> - Actions: Read（查看构建状态/日志/下载产物）
+> - Administration: Read and write + Repository creation（仅新建仓库时才需要）
+>
+> GitHub 推送不再接受账号密码，要用 Token 作为密码。
 
 ---
 

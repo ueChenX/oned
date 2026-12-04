@@ -7,7 +7,7 @@ name: Build native daemon
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    # 不限定分支：只要这次 push 的分支里有本文件就触发（main / swapfix-se2 / 其他）
   pull_request:
 
 permissions:
