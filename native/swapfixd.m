@@ -157,6 +157,26 @@ static uint64_t g_slide = 0;
 static BOOL g_allowWrite = NO;
 static BOOL g_dryRun = NO;
 
+// libjailbreak 的 kwrite32/kwrite64 返回 0 表示成功
+// （Dopamine BaseBin/libjailbreak/src/primitives.c: kwrite32 -> kwritebuf -> return 0）。
+// 之前按 "非 0 = 成功" 判断，导致每次成功写入都被当成失败：
+//   - apply_named 报 KW_FAIL / 回滚
+//   - swap config 写入后立刻回滚到原值（所以 2GB 上限永远不生效）
+// 这里彻底不依赖返回值，写后立即读回比对。
+static BOOL kw32(uint64_t addr, uint32_t v)
+{
+    if (!p_kwrite32) return NO;
+    p_kwrite32(addr, v);
+    return p_kread32(addr) == v;
+}
+
+static BOOL kw64(uint64_t addr, uint64_t v)
+{
+    if (!p_kwrite64) return NO;
+    p_kwrite64(addr, v);
+    return p_kread64(addr) == v;
+}
+
 static NSString *find_jbroot(void)
 {
     const char *env = getenv("CFFIXED_USER_HOME");
@@ -206,20 +226,39 @@ static BOOL load_jb(void)
             continue;
         }
         if (!init()) { logmsg(@"jb init failed"); g_lib = NULL; return NO; }
-        uint64_t vals[4];
-        memcpy(vals, gsi, 32);
-        uint64_t slide = vals[0], sbase = vals[1], base = vals[2], vbase = vals[3];
-        uint64_t cand[6] = {0};
+        // gSystemInfo 布局在不同 Dopamine 大版本间不同：
+        //   3.x: struct system_info { struct { slide, staticBase, staticSptmBase,
+        //        staticTxmBase, base, virtBase, ... } kernelConstant; ... }
+        // 之前按 1.x 假设的 (slide, sbase, base, vbase) 在 3.x 上取到的是
+        // staticBase/staticSptmBase/staticTxmBase，字段完全错位 -> base 找不到。
+        // 现在不假设顺序：slide 取 offset 0（各版本一致），其余把整块当 qword 表，
+        // 对每个 (q, q+slide) 做 magic 校验。
+        uint64_t qs[32];
+        memcpy(qs, gsi, sizeof(qs));
+        uint64_t slide = qs[0];
+        uint64_t cand[64];
         int n = 0;
-        if (base) cand[n++] = base;
-        if (vbase) { cand[n++] = vbase; cand[n++] = (vbase + slide) & U64_MAX_; }
-        if (sbase && slide) cand[n++] = (sbase + slide) & U64_MAX_;
-        if (sbase) cand[n++] = sbase;
+        for (int i = 0; i < 32; i++) {
+            uint64_t v = qs[i];
+            for (int k = 0; k < 2; k++) {
+                uint64_t c = (k == 0) ? v : ((v + slide) & U64_MAX_);
+                if (c < 0xFFFF000000000000ULL || (c & 0xFFF)) continue;  // 只试内核地址且页对齐
+                BOOL dup = NO;
+                for (int j = 0; j < n; j++) if (cand[j] == c) { dup = YES; break; }
+                if (!dup && n < 64) cand[n++] = c;
+            }
+        }
         g_base = 0;
         for (int i = 0; i < n; i++)
             if (p_kread32(cand[i]) == 0xFEEDFACF) { g_base = cand[i]; break; }
-        if (!g_base) { logmsg(@"base slide missing"); return NO; }
-        logmsg(@"native daemon start base=0x%llx slide=0x%llx", g_base, slide);
+        if (!g_base) {
+            logmsg(@"base slide missing (tried %d candidates, slide=0x%llx)", n, slide);
+            return NO;
+        }
+        logmsg(@"native daemon start base=0x%llx slide=0x%llx (tried %d candidates)",
+               g_base, slide, n);
+        logmsg(@"gSystemInfo[0..7]: %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx",
+               qs[0], qs[1], qs[2], qs[3], qs[4], qs[5], qs[6], qs[7]);
         return YES;
     }
     logmsg(@"libjailbreak load failed");
@@ -329,7 +368,7 @@ typedef struct {
 } NamedTarget;
 
 static NamedTarget NAMED[] = {
-    {"swap_all_apps", "swap_all_apps", "kern.memorystatus_swap_all_apps", "memorystatus_swap_all_apps", 1},
+    {"swap_all_apps", "swap_all_apps", "kern.memorystatus_swap_all_apps", "swap_all_apps", 1},
     {"ratio", "freeze_private_shared_pages_ratio", "kern.memorystatus_freeze_private_shared_pages_ratio", "memorystatus_freeze_private_shared_pages_ratio", 0},
     {"cand_band", "freeze_max_candidate_band", "kern.memorystatus_freeze_max_candidate_band", "memorystatus_freeze_max_candidate_band", 40},
     {"min_processes", "freeze_min_processes", "kern.memorystatus_freeze_min_processes", "memorystatus_freeze_min_processes", 0},
@@ -337,6 +376,8 @@ static NamedTarget NAMED[] = {
     {"pages_max", "freeze_pages_max", "kern.memorystatus_freeze_pages_max", "memorystatus_freeze_pages_max", INT_MAX_},
     {"proc_max", "freeze_processes_max", "kern.memorystatus_freeze_processes_max", "memorystatus_freeze_processes_max", 32},
     {"demotions", "max_freeze_demotions_daily", "kern.memorystatus_max_freeze_demotions_daily", "memorystatus_max_freeze_demotions_daily", 4},
+    // freezer 总开关：普通 RW int，sysctl 优先；失败退回内核改变量（注册名 freeze_enabled）
+    {"freeze_enabled", "freeze_enabled", "vm.freeze_enabled", "freeze_enabled", 1},
 };
 #define NNAMED ((int)(sizeof(NAMED) / sizeof(NAMED[0])))
 
@@ -367,25 +408,39 @@ static void scan_cstring(void)
     static uint8_t win[4096 + 96];
     for (int li = 0; li < NNAMED; li++) {
         const char *leaf = NAMED[li].leaf;
-        size_t nl = strlen(leaf) + 1;           // 含 \0
-        if (nl > sizeof(win)) continue;
+        // __cstring 里是 SYSCTL 注册的 name 参数。不同注册处前缀有无 memorystatus_
+        // 的情况都存在（例如 swap_all_apps 就没有），因此两种写法都试，避免一处写错整项失效。
+        char altbuf[128];
+        const char *variants[2] = { leaf, NULL };
+        if (!strncmp(leaf, "memorystatus_", 13)) {
+            snprintf(altbuf, sizeof(altbuf), "%s", leaf + 13);
+            variants[1] = altbuf;
+        } else {
+            snprintf(altbuf, sizeof(altbuf), "memorystatus_%s", leaf);
+            variants[1] = altbuf;
+        }
         NSMutableArray *hits = [NSMutableArray array];
-        for (uint64_t off = 0; off < s; off += 4096) {
-            size_t chunk = (size_t)((s - off < (uint64_t)sizeof(win)) ? (s - off) : (uint64_t)sizeof(win));
-            if (chunk < nl) break;
-            krw_bytes(a + off, win, chunk);
-            for (size_t i = 0; i + nl <= chunk && i < 4096; i++) {
-                if (memcmp(win + i, leaf, nl - 1) || win[i + nl - 1] != 0) continue;
-                BOOL pre_ok;
-                if (i > 0) pre_ok = (win[i - 1] == 0);
-                else if (off > 0) {
-                    uint64_t prevq = p_kread64(a + off - 8);
-                    pre_ok = ((prevq >> 56) & 0xFF) == 0;
-                } else pre_ok = YES;
-                if (!pre_ok) continue;
-                uint64_t h = a + off + i;
-                if (!hits.count || [hits.lastObject unsignedLongLongValue] != h)
-                    [hits addObject:@(h)];
+        for (int vi = 0; vi < 2 && hits.count == 0; vi++) {
+            const char *name = variants[vi];
+            size_t nl = strlen(name) + 1;           // 含 \0
+            if (nl > sizeof(win)) continue;
+            for (uint64_t off = 0; off < s; off += 4096) {
+                size_t chunk = (size_t)((s - off < (uint64_t)sizeof(win)) ? (s - off) : (uint64_t)sizeof(win));
+                if (chunk < nl) break;
+                krw_bytes(a + off, win, chunk);
+                for (size_t i = 0; i + nl <= chunk && i < 4096; i++) {
+                    if (memcmp(win + i, name, nl - 1) || win[i + nl - 1] != 0) continue;
+                    BOOL pre_ok;
+                    if (i > 0) pre_ok = (win[i - 1] == 0);
+                    else if (off > 0) {
+                        uint64_t prevq = p_kread64(a + off - 8);
+                        pre_ok = ((prevq >> 56) & 0xFF) == 0;
+                    } else pre_ok = YES;
+                    if (!pre_ok) continue;
+                    uint64_t h = a + off + i;
+                    if (!hits.count || [hits.lastObject unsignedLongLongValue] != h)
+                        [hits addObject:@(h)];
+                }
             }
         }
         g_strings[[NSString stringWithUTF8String:leaf]] = hits;
@@ -428,8 +483,10 @@ static void fused_data_scan(void)
             if (p1a && p2a && p2a == p1a - 8 && p1a == a + off - 8) {
                 uint64_t va = p2, vb = p1, vc = q;
                 if (va >= 16 && va <= 65536 && (va & (va - 1)) == 0) {
+                    // 默认态与"已应用"态（MAX/MAX）都要认，否则清缓存后定位不到 triple
                     if ((vb == 34 * va / 10 && vc == 26 * va / 10) ||
-                        (vb == 17 * va / 10 && vc == 13 * va / 10)) {
+                        (vb == 17 * va / 10 && vc == 13 * va / 10) ||
+                        (vb == U64_MAX_ && vc == U64_MAX_)) {
                         logmsg(@"triple candidate a=%llu at +0x%llx", va, p2a - g_base);
                         if (va > bestA) { bestA = va; bestAddr = p2a; }
                     }
@@ -465,10 +522,14 @@ static int count_swapfiles(void)
 
 static uint64_t resolve_oid_var(const char *leaf, int cur)
 {
+    // 不能用 cur 做硬过滤：freeze_* 是 EXPERIMENT_FACTOR 型 sysctl，
+    // 读出的 cur 是"实验因子"（常为 0）而不是变量真值。原来用 cur 严格相等校验，
+    // 会把全部合法候选筛掉 -> NOT_LOCATABLE，这正是"完全没生效"的主因之一。
+    // 现在结构合法候选去重后唯一即接受；只有歧义时才用 cur 投票。
     NSArray *addrs = g_strings[[NSString stringWithUTF8String:leaf]];
     if (!addrs.count) return 0;
-    uint64_t found = 0;
-    int ambiguous = 0;
+    uint64_t cand[64];
+    int n = 0;
     for (NSNumber *snum in addrs) {
         NSArray *ptrs = g_ptrHits[snum];
         for (NSNumber *pnum in ptrs) {
@@ -485,26 +546,35 @@ static uint64_t resolve_oid_var(const char *leaf, int cur)
                 if (((kind & 0xF) != SF_CTLTYPE_INT) && ((kind & 0xF) != SF_CTLTYPE_QUAD)) continue;
                 if (!(kind & SF_CTLFLAG_RD) || number > 65535) continue;
                 if (!in_text(handler) || !in_data(arg1)) continue;
-                uint64_t cands[2] = {0};
+                uint64_t sub[2] = {0};
                 int nc = 0;
                 if (arg2 == 1) {            // EXPERIMENT_FACTOR: arg1 -> experiment_spec{ptr,...}
                     uint64_t q0 = p_kread64(arg1);
-                    if (q0 && in_data(q0)) cands[nc++] = q0;
+                    if (q0 && in_data(q0)) sub[nc++] = q0;
                 } else {
-                    cands[nc++] = arg1;
+                    sub[nc++] = arg1;
                     uint64_t q0 = p_kread64(arg1);
-                    if (q0 && q0 != arg1 && in_data(q0)) cands[nc++] = q0;
+                    if (q0 && q0 != arg1 && in_data(q0)) sub[nc++] = q0;
                 }
                 for (int ci = 0; ci < nc; ci++) {
-                    if (cands[ci] % 4) continue;
-                    if ((int)p_kread32(cands[ci]) != cur) continue;
-                    if (found && found != cands[ci]) ambiguous = 1;
-                    else found = cands[ci];
+                    uint64_t c = sub[ci];
+                    if (c % 4) continue;
+                    BOOL dup = NO;
+                    for (int k = 0; k < n; k++) if (cand[k] == c) { dup = YES; break; }
+                    if (!dup && n < 64) cand[n++] = c;
                 }
             }
         }
     }
-    return ambiguous ? 0 : found;
+    if (n == 0) return 0;
+    if (n == 1) return cand[0];
+    uint64_t hit = 0;
+    int hits = 0;
+    for (int i = 0; i < n; i++) {
+        if ((int)p_kread32(cand[i]) == cur) { hit = cand[i]; hits++; }
+    }
+    if (hits != 1) logmsg(@"oid %s ambiguous (%d candidates)", leaf, n);
+    return (hits == 1) ? hit : 0;
 }
 
 static uint64_t find_swap_config(uint64_t triple, int disk)
@@ -550,10 +620,13 @@ static uint64_t cached_var(const char *key, int cur, int target)
     uint64_t addr = g_base + [c[@"off"] unsignedLongLongValue];
     if (addr % 4) return 0;
     int v = (int)p_kread32(addr);
-    return (v == cur || v == target) ? addr : 0;
+    // 以"当前位置的值 ∈ {原始值, 目标值}"为准。不能用 sysctl 读数做基准：
+    // EXPERIMENT_FACTOR 型 sysctl 读到的不是变量真值，否则缓存每次失效、每次全量重扫。
+    int orig = [c[@"orig"] intValue];
+    return (v == orig || v == target || v == cur) ? addr : 0;
 }
 
-static BOOL apply_named(NamedTarget *t, int target, NSMutableDictionary *results)
+static BOOL apply_named(NamedTarget *t, int target, BOOL trySysctl, NSMutableDictionary *results)
 {
     NSString *ns = [NSString stringWithUTF8String:t->sysctl];
     int cur = sysctl_get_int(ns);
@@ -562,12 +635,15 @@ static BOOL apply_named(NamedTarget *t, int target, NSMutableDictionary *results
     rec[@"cur"] = @(cur);
     rec[@"target"] = @(target);
     if (cur == SENTINEL) { rec[@"status"] = @"NO_SYSCTL"; return NO; }
-    if (cur == target) { rec[@"status"] = @"ALREADY"; rec[@"how"] = @"-"; return YES; }
-    // 1) sysctl -w 优先
-    if (g_allowWrite && !g_dryRun && sysctl_set_int(ns, target) && sysctl_get_int(ns) == target) {
-        rec[@"status"] = @"APPLIED";
-        rec[@"how"] = @"sysctl-w";
-        return YES;
+    // 1) 只有普通 RW 整数项（freeze_enabled）先试 sysctl。
+    //    其余目标是 EXPERIMENT_FACTOR 型：写进去的是"实验因子"而不是变量值，
+    //    语义与目标无关且可能触发异常倍数行为，必须走内核直接改变量。
+    if (trySysctl && g_allowWrite && !g_dryRun) {
+        if (sysctl_set_int(ns, target) && sysctl_get_int(ns) == target) {
+            rec[@"status"] = @"APPLIED";
+            rec[@"how"] = @"sysctl-w";
+            return YES;
+        }
     }
     // 2) 内核写：缓存优先，否则动态定位
     uint64_t var = cached_var(t->key, cur, target);
@@ -575,19 +651,37 @@ static BOOL apply_named(NamedTarget *t, int target, NSMutableDictionary *results
     else {
         if (!ensure_scan()) { rec[@"status"] = @"SCAN_FAIL"; return NO; }
         var = resolve_oid_var(t->leaf, cur);
-        if (!var) { rec[@"status"] = @"NOT_LOCATABLE"; return NO; }
+        if (!var) {
+            // 定位不到时，仅在 sysctl 读数已达标时才不报问题
+            if (cur == target) { rec[@"status"] = @"ALREADY"; rec[@"how"] = @"sysctl-only"; return YES; }
+            rec[@"status"] = @"NOT_LOCATABLE";
+            return NO;
+        }
         g_vars[[NSString stringWithUTF8String:t->key]] =
             @{@"off": @(var - g_base), @"orig": @(cur), @"target": @(target)};
         rec[@"how"] = @"oid";
     }
     rec[@"off"] = @(var - g_base);
+    // 3) 是否已达标只看**变量真值**。
+    //    freeze_* 的 sysctl 读数是实验因子（常为 0），拿它比较会让目标为 0 的项
+    //    （ratio / min_processes）被误判成 ALREADY 永久跳过——这也是"没效果"的主因之一。
+    int vv = (int)p_kread32(var);
+    rec[@"var_value"] = @(vv);
+    if (vv == target) {
+        rec[@"status"] = @"ALREADY";
+        rec[@"how"] = @"kread";
+        g_vars[[NSString stringWithUTF8String:t->key]] =
+            @{@"off": @(var - g_base), @"orig": @(vv), @"target": @(target)};
+        return YES;
+    }
     if (!g_allowWrite) { rec[@"status"] = g_dryRun ? @"DRYRUN" : @"PROBE_ONLY"; return NO; }
-    logmsg(@"kwrite32 +0x%llx = %d (%s)", var - g_base, target, t->key);
-    if (!p_kwrite32(var, (uint32_t)target)) { rec[@"status"] = @"KW_FAIL"; return NO; }
-    int now = sysctl_get_int(ns);
+    logmsg(@"kwrite32 +0x%llx = %d (%s) [cur=%d var=%d]", var - g_base, target, t->key, cur, vv);
+    if (!kw32(var, (uint32_t)target)) { rec[@"status"] = @"KW_FAIL"; return NO; }
+    // 校验读变量本身（kw32 内部已读回，这里再确认一次）
+    int now = (int)p_kread32(var);
     if (now != target) {
-        logmsg(@"verify failed for %s (sysctl=%d) — rolling back", t->key, now);
-        p_kwrite32(var, (uint32_t)cur);
+        logmsg(@"verify failed for %s (kread32=%d) — rolling back", t->key, now);
+        kw32(var, (uint32_t)vv);
         rec[@"status"] = @"VERIFY_FAIL_ROLLED_BACK";
         return NO;
     }
@@ -629,8 +723,8 @@ static BOOL apply_swap(NSMutableDictionary *results)
             uint64_t cur = p_kread64(triple + off);
             if (cur == U64_MAX_) continue;
             logmsg(@"kwrite64 +0x%llx = UINT64_MAX (reclaim %s)", triple + off - g_base, i ? "min" : "thr");
-            if (p_kwrite64(triple + off, U64_MAX_) && p_kread64(triple + off) == U64_MAX_) continue;
-            p_kwrite64(triple + off, cur);
+            if (kw64(triple + off, U64_MAX_)) continue;
+            kw64(triple + off, cur);
             logmsg(@"reclaim write verify failed — rolled back");
             rec[@"status"] = @"VERIFY_FAIL_ROLLED_BACK";
         }
@@ -667,8 +761,9 @@ static BOOL apply_swap(NSMutableDictionary *results)
         logmsg(@"缩容 %d->%d 需要重启手机（磁盘已有 %d 个 swapfile）", cur, tgtCfg, disk);
     } else {
         logmsg(@"kwrite32 +0x%llx = %d (config)", cfg - g_base, tgtCfg);
-        if (p_kwrite32(cfg, (uint32_t)tgtCfg) && (int)p_kread32(cfg) == tgtCfg) crec[@"status"] = @"APPLIED";
-        else { p_kwrite32(cfg, (uint32_t)cur); crec[@"status"] = @"VERIFY_FAIL_ROLLED_BACK"; }
+        // kw32 内部已读回校验
+        if (kw32(cfg, (uint32_t)tgtCfg)) crec[@"status"] = @"APPLIED";
+        else { kw32(cfg, (uint32_t)cur); crec[@"status"] = @"VERIFY_FAIL_ROLLED_BACK"; }
     }
     // 预热：config 是上限，vm.swapusage 只统计已实际创建的文件。
     // 临时把 hiwater_segs(triple[0]) 抬到 UINT64_MAX 触发内核 create thread 补文件到上限，
@@ -689,7 +784,7 @@ static BOOL apply_swap(NSMutableDictionary *results)
         @try {
             if (startFiles >= tgtCfg || disk >= tgtCfg) {
                 pr[@"status"] = @"ALREADY";
-            } else if (!p_kwrite64(hiwAddr, U64_MAX_) || p_kread64(hiwAddr) != U64_MAX_) {
+            } else if (!kw64(hiwAddr, U64_MAX_)) {
                 pr[@"status"] = @"KW_FAIL_HIWATER";
             } else {
                 logmsg(@"prewarm: hiwater -> UINT64_MAX, waiting files %d -> %d", startFiles, tgtCfg);
@@ -709,7 +804,7 @@ static BOOL apply_swap(NSMutableDictionary *results)
         } @catch (NSException *e) {
             pr[@"status"] = @"ERROR";
         } @finally {
-            BOOL restored = p_kwrite64(hiwAddr, origHiw) && p_kread64(hiwAddr) == origHiw;
+            BOOL restored = kw64(hiwAddr, origHiw);
             pr[@"restore"] = restored ? @"OK" : @"FAIL";
             if (!restored) logmsg(@"prewarm: WARN failed to restore hiwater 0x%llx", origHiw);
         }
@@ -720,8 +815,12 @@ static BOOL apply_swap(NSMutableDictionary *results)
 static NSDictionary *apply_all(void)
 {
     NSMutableDictionary *results = [NSMutableDictionary dictionary];
-    for (int i = 0; i < NNAMED; i++)
-        apply_named(&NAMED[i], tgt_for(NAMED[i].tjson, NAMED[i].dflt), results);
+    for (int i = 0; i < NNAMED; i++) {
+        // freeze_enabled 是普通 RW int（vm.freeze_enabled），可直接 sysctl 写；
+        // 其余是 EXPERIMENT_FACTOR 型，只能内核写。
+        BOOL trySysctl = !strcmp(NAMED[i].key, "freeze_enabled");
+        apply_named(&NAMED[i], tgt_for(NAMED[i].tjson, NAMED[i].dflt), trySysctl, results);
+    }
     struct { const char *key, *tjson, *sysctl; int dflt; } sysonly[] = {
         {"apps_idle", "apps_idle_delay_time", "kern.memorystatus_apps_idle_delay_time", 0},
         {"sysprocs_idle", "sysprocs_idle_delay_time", "kern.memorystatus_sysprocs_idle_delay_time", 0},
@@ -739,15 +838,7 @@ static NSDictionary *apply_all(void)
         else rec[@"status"] = (sysctl_set_int(ns, tgt) && sysctl_get_int(ns) == tgt) ? @"APPLIED" : @"SYSCTL_FAIL";
     }
     int fe = sysctl_get_int(@"vm.freeze_enabled");
-    if (fe != SENTINEL) {
-        NSMutableDictionary *rec = [NSMutableDictionary dictionary];
-        results[@"freeze_enabled"] = rec;
-        rec[@"cur"] = @(fe);
-        rec[@"target"] = @1;
-        if (fe == 1) rec[@"status"] = @"ALREADY";
-        else if (!g_allowWrite) rec[@"status"] = g_dryRun ? @"DRYRUN" : @"PROBE_ONLY";
-        else rec[@"status"] = sysctl_set_int(@"vm.freeze_enabled", 1) ? @"APPLIED" : @"SYSCTL_FAIL";
-    }
+    (void)fe;   // vm.freeze_enabled 已并入 NAMED（sysctl 优先，失败退回内核写）
     apply_swap(results);
     json_write(g_offsets, OFFSETS_PATH);
     return results;
@@ -817,12 +908,13 @@ static NSSet *protect_list(NSDictionary *prefs)
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        BOOL probe = NO, applyOnce = NO, force = NO;
+        BOOL probe = NO, applyOnce = NO, force = NO, selftestMode = NO;
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--probe")) probe = YES;
             else if (!strcmp(argv[i], "--apply-once")) applyOnce = YES;
             else if (!strcmp(argv[i], "--dry-run")) g_dryRun = YES;
             else if (!strcmp(argv[i], "--force-device")) force = YES;
+            else if (!strcmp(argv[i], "--selftest")) selftestMode = YES;
         }
         logmsg(@"main start jbroot=%@", find_jbroot());
 
@@ -846,6 +938,30 @@ int main(int argc, char **argv)
             sleep(10);
         }
         if (!ok) return 1;
+
+        if (selftestMode) {
+            NSMutableString *o = [NSMutableString string];
+            [o appendString:@"=================================================================\n"];
+            [o appendString:@"SwapFix native selftest (read-only, 不写内核)\n"];
+            [o appendString:@"=================================================================\n"];
+            [o appendFormat:@"device      : %@ %@\n", machine, osv];
+            [o appendFormat:@"target gate : %@ %@ -> %@\n", TARGET_MACHINE, TARGET_OSVERSION,
+                device_ok ? @"MATCH" : @"NO MATCH (只会探测)"];
+            [o appendFormat:@"jbroot      : %@\n", find_jbroot()];
+            [o appendFormat:@"libjailbreak: OK\n"];
+            [o appendFormat:@"slide       : 0x%llx\n", g_slide];
+            [o appendFormat:@"kernel base : 0x%llx magic=0x%x %@\n", g_base, p_kread32(g_base),
+                p_kread32(g_base) == 0xFEEDFACF ? @"OK" : @"BAD"];
+            [o appendString:@"-----------------------------------------------------------------\n"];
+            [o appendString:@"sysctl (EXPERIMENT_FACTOR 型读出的是因子，非变量真值):\n"];
+            for (int i = 0; i < NNAMED; i++)
+                [o appendFormat:@"  %-56s %d\n", NAMED[i].sysctl, sysctl_get_int([NSString stringWithUTF8String:NAMED[i].sysctl])];
+            [o appendFormat:@"  %-56s %d\n", "disk swapfiles", count_swapfiles()];
+            [o appendString:@"-----------------------------------------------------------------\n"];
+            [o appendString:@"结论: libjailbreak 与内核基址正常。下一步跑 --probe。\n"];
+            printf("%s", o.UTF8String);
+            return 0;
+        }
 
         // 偏移缓存（与 python 版同 schema：{machine, osversion, base, vars:{...}}）
         NSMutableDictionary *cache = [NSMutableDictionary dictionary];

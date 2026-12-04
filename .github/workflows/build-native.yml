@@ -49,7 +49,9 @@ jobs:
         run: ls "$HOME/theos/sdks" | grep -i "iPhoneOS16.5.sdk" || (echo "SDK 16.5 missing"; exit 1)
 
       - name: Sanity test (python daemon locator on mock kernel)
-        run: python3 tools/test_mock.py
+        run: |
+          python3 tools/test_mock.py
+          python3 tools/test_regress.py
 
       - name: Build swapfixd.native
         working-directory: native

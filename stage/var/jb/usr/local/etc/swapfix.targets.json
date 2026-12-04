@@ -18,6 +18,9 @@
   "freeze_processes_max": 32,
   "max_freeze_demotions_daily": 4,
 
+  "_freeze_enabled": "freezer 总开关。必须为 1，否则上面所有 freeze_* 参数都不会有任何行为",
+  "freeze_enabled": 1,
+
   "apps_idle_delay_time": 0,
   "sysprocs_idle_delay_time": 0,
 

@@ -19,10 +19,14 @@ chown mobile:mobile "$PREFS" 2>/dev/null || true
 chmod 600 "$PREFS" 2>/dev/null || true
 
 # 2) 给 python3 签 memorystatus entitlements（band 保护循环需要）
+#    原生版自带 entitlements，装了原生版就不必动 python3（重签有把 python3 弄坏的风险）。
 PY=/var/jb/usr/bin/python3
 LDID=/var/jb/usr/bin/ldid
 ENT=/var/jb/usr/local/etc/py3m.ent.plist
-if [ -x "$LDID" ] && [ -f "$ENT" ]; then
+NATIVE=/var/jb/usr/local/bin/swapfixd.native
+if [ -x "$NATIVE" ]; then
+    echo "SwapFix: native daemon present, skip re-signing python3"
+elif [ -x "$LDID" ] && [ -f "$ENT" ]; then
     REAL="$PY"
     while [ -L "$REAL" ]; do
         T=$(readlink "$REAL")
@@ -55,6 +59,8 @@ launchctl bootout system/com.gavin.swapfixd >/dev/null 2>&1
 launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.gavin.swapfixd.plist >/dev/null 2>&1 || true
 killall -9 Preferences >/dev/null 2>&1 || true
 
-echo "SwapFix SE2 已安装。建议先跑只读探测："
-echo "  /var/jb/usr/bin/python3 /var/jb/usr/local/bin/swapfixd.py --probe"
+echo "SwapFix SE2 已安装。建议先跑只读自检（30 秒）："
+echo "  /var/jb/usr/local/bin/swapfixd --selftest"
+echo "然后跑只读探测："
+echo "  /var/jb/usr/local/bin/swapfixd --probe"
 exit 0

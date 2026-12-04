@@ -91,8 +91,12 @@ DEFAULT_SCAN_BUDGET_MB = 96
 # ---------------------------------------------------------------------------
 
 NAMED_TARGETS = [
+    # leaf = XNU 里 SYSCTL 注册时的 name 字符串（存在 __cstring 中）。
+    # 注意 swap_all_apps 注册在父节点 _kern_memorystatus 下，名字就是 "swap_all_apps"，
+    # 没有 memorystatus_ 前缀；其余 7 个是 EXPERIMENT_FACTOR_UINT(_kern, memorystatus_freeze_*)
+    # 注册，名字本身带 memorystatus_ 前缀。
     ("swap_all_apps", "swap_all_apps",
-     "kern.memorystatus_swap_all_apps", "memorystatus_swap_all_apps", 1),
+     "kern.memorystatus_swap_all_apps", "swap_all_apps", 1),
     ("ratio", "freeze_private_shared_pages_ratio",
      "kern.memorystatus_freeze_private_shared_pages_ratio",
      "memorystatus_freeze_private_shared_pages_ratio", 0),
@@ -114,6 +118,10 @@ NAMED_TARGETS = [
     ("demotions", "max_freeze_demotions_daily",
      "kern.memorystatus_max_freeze_demotions_daily",
      "memorystatus_max_freeze_demotions_daily", 4),
+    # freezer 总开关。普通 RW int，sysctl 可直接写；万一失败会退回内核改变量
+    # （变量 vm_freeze_enabled，注册名 "freeze_enabled" 挂在 _vm 下）。
+    ("freeze_enabled", "freeze_enabled",
+     "vm.freeze_enabled", "freeze_enabled", 1),
 ]
 
 # 只走 sysctl 的 RW 项（PROC handler，无内核 OID 可定位）
@@ -123,6 +131,9 @@ SYSCTL_ONLY_TARGETS = [
     ("sysprocs_idle", "sysprocs_idle_delay_time",
      "kern.memorystatus_sysprocs_idle_delay_time", 0),
 ]
+
+# 可以用 sysctl -w 直接写的普通 RW 整数项（写失败再退回内核改变量）
+SYSCTL_WRITABLE = {"freeze_enabled"}
 
 # ---------------------------------------------------------------------------
 # 日志
@@ -248,6 +259,7 @@ class Jailbreak:
 
     def __init__(self):
         self.lib = None
+        self.path = None
         self.base = 0
         self.slide = 0
         self.segments = {}     # name -> (runtime_addr, size)
@@ -283,6 +295,7 @@ class Jailbreak:
                 lib.kwrite64.restype = ctypes.c_int
                 lib.kwrite64.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
                 self.lib = lib
+                self.path = p
                 break
             except OSError as e:
                 logmsg("dlopen %s: %s" % (p, e))
@@ -293,22 +306,29 @@ class Jailbreak:
         if not rc:
             logmsg("jbclient_initialize_primitives failed (jailbreakd reachable?)")
             return False
+        # gSystemInfo 的字段布局在不同 Dopamine 大版本间变化过：
+        #   1.x: (slide, ...) 简单结构
+        #   3.x: struct system_info { struct { slide, staticBase, staticSptmBase, staticTxmBase,
+        #                                        base, virtBase, ... } kernelConstant; ... }
+        # 之前按 1.x 猜的 (slide, sbase, base, vbase) 在 3.x 上取到的是
+        # staticBase/staticSptmBase/staticTxmBase —— 字段完全错位，base 自然找不到。
+        # 现在不假设顺序：slide 取 offset 0（各版本一致），其余把整块当 qword 表，
+        # 对每个 (q, q+slide) 做内核 Mach-O magic 校验，谁命中用谁。
         try:
-            gsi = (ctypes.c_char * 128).in_dll(self.lib, "gSystemInfo").raw
-            self.gsi = struct.unpack("<QQQQ", gsi[:32])
+            raw = (ctypes.c_char * 256).in_dll(self.lib, "gSystemInfo").raw
         except Exception as e:
             logmsg("gSystemInfo read failed: %s" % e)
             return False
-        slide, sbase, base, vbase = self.gsi
+        qs = struct.unpack("<32Q", raw[:256])
+        slide = qs[0]
+        self.gsi_raw = qs
+        self.gsi = (slide, qs[1], qs[4], qs[5])   # 仅用于日志展示
         cand = []
-        if base:
-            cand.append(base)
-        if vbase:
-            cand += [vbase, (vbase + slide) & UINT64_MAX]
-        if sbase and slide:
-            cand.append((sbase + slide) & UINT64_MAX)
-        if sbase:
-            cand.append(sbase)
+        for v in qs:
+            for c in (v, (v + slide) & UINT64_MAX):
+                # 只试"像内核地址且页对齐"的值，避免 kread 非法地址
+                if c >= 0xFFFF000000000000 and (c & 0xFFF) == 0 and c not in cand:
+                    cand.append(c)
         self.base = 0
         for c in cand:
             try:
@@ -318,10 +338,10 @@ class Jailbreak:
             except Exception:
                 continue
         if not self.base:
-            logmsg("base slide missing (kernel magic not found at any candidate)")
+            logmsg("base slide missing (tried %d candidates, slide=0x%x)" % (len(cand), slide))
             return False
-        logmsg("native daemon start base=0x%x gSystemInfo(slide=0x%x sbase=0x%x base=0x%x vbase=0x%x)"
-               % (self.base, slide, sbase, base, vbase))
+        logmsg("native daemon start base=0x%x slide=0x%x (tried %d candidates)"
+               % (self.base, slide, len(cand)))
         return True
 
     # ---- 原语 ----
@@ -333,10 +353,28 @@ class Jailbreak:
         return self.lib.kread64(ctypes.c_uint64(addr))
 
     def kwrite32(self, addr, val):
-        return self.lib.kwrite32(ctypes.c_uint64(addr), ctypes.c_uint32(val)) != 0
+        """写 4 字节，结果以**读回**为准。
+
+        注意：libjailbreak 的 kwrite32/kwritebuf 返回 0 表示成功
+        （见 Dopamine BaseBin/libjailbreak/src/primitives.c），不是 !=0 成功。
+        不同 Dopamine 版本/实现可能不一致，所以这里完全忽略返回值，
+        写完立即读回比对，彻底消除 ABI 语义歧义。
+        """
+        val &= 0xFFFFFFFF
+        try:
+            self.lib.kwrite32(ctypes.c_uint64(addr), ctypes.c_uint32(val))
+        except Exception:
+            return False
+        return self.kread32(addr) == val
 
     def kwrite64(self, addr, val):
-        return self.lib.kwrite64(ctypes.c_uint64(addr), ctypes.c_uint64(val)) != 0
+        """写 8 字节，结果以读回为准（原因同 kwrite32）。"""
+        val &= UINT64_MAX
+        try:
+            self.lib.kwrite64(ctypes.c_uint64(addr), ctypes.c_uint64(val))
+        except Exception:
+            return False
+        return self.kread64(addr) == val
 
     def kread_bytes(self, addr, n):
         out = bytearray()
@@ -474,6 +512,21 @@ class KernelLocator:
 
     # -- 第 1 步：__cstring 找叶子名字 --
 
+    @staticmethod
+    def _name_variants(leaf):
+        """__cstring 里存的是 SYSCTL 注册时的 name 参数。不同内核/版本里前缀
+        有无 memorystatus_ 的情况都存在（例如 swap_all_apps 就没有），
+        所以对每个 leaf 同时尝试带前缀与去前缀两种写法，避免一处写错就整项失效。"""
+        out = [leaf]
+        pre = "memorystatus_"
+        if leaf.startswith(pre):
+            alt = leaf[len(pre):]
+        else:
+            alt = pre + leaf
+        if alt and alt != leaf:
+            out.append(alt)
+        return out
+
     def find_strings(self, leaves):
         for leaf in leaves:
             if leaf in self.strings:
@@ -483,22 +536,25 @@ class KernelLocator:
                 a, s = self.jb.sections[key]
             else:
                 a, s = self.jb.segments.get("__TEXT", (0, 0))
-            needle = leaf.encode() + b"\0"
             hits = []
-            # 渐进式：kernel 主体的字符串在 __cstring 前部
-            for frac in (0.0625, 0.25, 1.0):
-                step = max(4096, int(s * frac))
-                found = self._scan_region(a, min(step, s), [needle], "cstring:" + leaf)
-                for h in found[needle]:
-                    # 完整字符串：前一个字节必须是 \0
-                    pre_ok = True
-                    if h > a:
-                        try:
-                            pre_ok = self.jb.kread_bytes(h - 8, 8)[7] == 0
-                        except Exception:
-                            pre_ok = False
-                    if pre_ok and h not in hits:
-                        hits.append(h)
+            for name in self._name_variants(leaf):
+                needle = name.encode() + b"\0"
+                # 渐进式：kernel 主体的字符串在 __cstring 前部
+                for frac in (0.0625, 0.25, 1.0):
+                    step = max(4096, int(s * frac))
+                    found = self._scan_region(a, min(step, s), [needle], "cstring:" + name)
+                    for h in found[needle]:
+                        # 完整字符串：前一个字节必须是 \0
+                        pre_ok = True
+                        if h > a:
+                            try:
+                                pre_ok = self.jb.kread_bytes(h - 8, 8)[7] == 0
+                            except Exception:
+                                pre_ok = False
+                        if pre_ok and h not in hits:
+                            hits.append(h)
+                    if hits:
+                        break
                 if hits:
                     break
             self.strings[leaf] = hits
@@ -580,8 +636,11 @@ class KernelLocator:
                     if prev2_addr == prev1_addr - 8 and prev1_addr == (a + off) - 8:
                         va, vb, vc = prev2, prev1, q
                         if 16 <= va <= 65536 and (va & (va - 1)) == 0:
+                            # 默认态（1.7x/1.3x 或 3.4x/2.6x）与已应用态（MAX/MAX）都要能认，
+                            # 否则清掉缓存后再启动会定位不到 triple（参数已经被改成 MAX 了）。
                             if (vb == (34 * va) // 10 and vc == (26 * va) // 10) or \
-                               (vb == (17 * va) // 10 and vc == (13 * va) // 10):
+                               (vb == (17 * va) // 10 and vc == (13 * va) // 10) or \
+                               (vb == UINT64_MAX and vc == UINT64_MAX):
                                 if (prev2_addr, va, vb, vc) not in triples:
                                     triples.append((prev2_addr, va, vb, vc))
                 prev2, prev2_addr = prev1, prev1_addr
@@ -596,28 +655,41 @@ class KernelLocator:
 
     # -- OID 解析 --
 
-    def resolve_oid_var(self, leaf, cur_value):
-        """返回 (var_addr 或 None, 说明)。"""
-        if cur_value is None:
-            return None, "sysctl unreadable"
+    def resolve_oid_var(self, leaf, cur_value=None):
+        """返回 (var_addr 或 None, 说明)。
+
+        注意：不要用 cur_value 做硬过滤。freeze_* 是 EXPERIMENT_FACTOR 型 sysctl，
+        sysctl 读出的 cur 是"实验因子"（常为 0），并不是变量真值；拿它做严格相等校验
+        会把所有合法候选筛掉，导致 NOT_LOCATABLE —— 这正是之前"完全没生效"的另一主因。
+        改为：结构合法候选去重后唯一即接受；有歧义时才用 cur 投票。
+        """
         s_addrs = self.strings.get(leaf)
         if not s_addrs:
             return None, "name string not found"
         cands = []
         for s in s_addrs:
             for p in self.ptr_hits.get(s, []):
-                var = self._oid_var_at(p, cur_value)
-                if var:
-                    cands.append(var)
+                cands.extend(self._oid_var_candidates(p))
         uniq = sorted(set(cands))
+        if not uniq:
+            return None, "no valid oid"
         if len(uniq) == 1:
             return uniq[0], "oid+0x%x" % (uniq[0] - self.jb.base)
-        if not uniq:
-            return None, "no validated oid"
+        if cur_value is not None:
+            match = []
+            for c in uniq:
+                try:
+                    if self.jb.kread32(c) == (cur_value & 0xFFFFFFFF):
+                        match.append(c)
+                except Exception:
+                    pass
+            if len(match) == 1:
+                return match[0], "oid+cur+0x%x" % (match[0] - self.jb.base)
         return None, "ambiguous(%d)" % len(uniq)
 
-    def _oid_var_at(self, p_name, cur_value):
-        """p_name：存放 name 指针的 qword 地址。两种布局尝试。"""
+    def _oid_var_candidates(self, p_name):
+        """p_name：存放 name 指针的 qword 地址。返回结构合法的变量地址候选。"""
+        out = []
         for name_off, arg1_off in ((0x28, 0x18), (0x20, 0x10)):
             oid = p_name - name_off
             if oid % 8:
@@ -655,14 +727,9 @@ class KernelLocator:
                 if q0 and self.jb.in_data(q0) and q0 != arg1:
                     cands.append(q0)
             for c in cands:
-                if c % 4:
-                    continue
-                try:
-                    if self.jb.kread32(c) == cur_value:
-                        return c
-                except Exception:
-                    continue
-        return None
+                if c % 4 == 0:
+                    out.append(c)
+        return out
 
     # -- config 对 --
 
@@ -773,8 +840,17 @@ class Applier:
         if not c or not self.jb.base:
             return None
         addr = self.jb.base + c["off"]
+        # 缓存有效性以"当前位置的值 ∈ {原始值, 目标值}"判断。
+        # 不能用 sysctl 读数做基准：EXPERIMENT_FACTOR 型 sysctl 读到的不是变量真值，
+        # 否则缓存会每次都失效、每次开机都全量重扫。
+        vals = {target & 0xFFFFFFFF}
+        orig = c.get("orig")
+        if isinstance(orig, int):
+            vals.add(orig & 0xFFFFFFFF)
+        if isinstance(cur, int):
+            vals.add(cur & 0xFFFFFFFF)
         try:
-            if addr % 4 == 0 and self.jb.kread32(addr) in (cur, target):
+            if addr % 4 == 0 and self.jb.kread32(addr) in vals:
                 return addr
         except Exception:
             pass
@@ -790,7 +866,15 @@ class Applier:
         all_cached = True
         for key, tkey, sysctl_name, leaf, dflt in NAMED_TARGETS:
             cur = sysctl_get_int(sysctl_name)
-            if cur is None or self._cached_var(key, cur, self._tgt(tkey, dflt)) is None:
+            tgt = self._tgt(tkey, dflt)
+            if cur is None:
+                all_cached = False
+                break
+            # 可由 sysctl 直接写且已达标的项（vm.freeze_enabled）不需要内核地址，
+            # 否则每次启动都会因为"没有缓存地址"触发一次全量重扫。
+            if cur == tgt and key in SYSCTL_WRITABLE:
+                continue
+            if self._cached_var(key, cur, tgt) is None:
                 all_cached = False
                 break
         c_triple = self._cache.get("vars", {}).get("triple")
@@ -824,23 +908,22 @@ class Applier:
 
     # ---- 命名参数 ----
 
-    def apply_named(self, key, tkey, sysctl_name, leaf, target):
+    def apply_named(self, key, tkey, sysctl_name, leaf, target, try_sysctl=False):
         cur = sysctl_get_int(sysctl_name)
         rec = {"cur": cur, "target": target}
         self.results[key] = rec
         if cur is None:
             rec.update(status="NO_SYSCTL")
             return False
-        if cur == target:
-            rec.update(status="ALREADY", how="-")
-            return True
-        # 1) sysctl -w 优先（RW 项 / 实验因子可能直接可写）
-        if self.allow_write and not self.dry_run:
+        # 1) sysctl -w 只用于明确是普通 RW 整数的项。
+        #    freeze_* 是 EXPERIMENT_FACTOR 型 sysctl：写进去的是"实验因子"而不是变量值，
+        #    语义与目标值无关（还可能触发异常的倍数行为），因此禁止走这条路。
+        if try_sysctl and self.allow_write and not self.dry_run:
             ok, err = sysctl_set_int(sysctl_name, target)
             if ok and sysctl_get_int(sysctl_name) == target:
                 rec.update(status="APPLIED", how="sysctl-w")
                 return True
-        # 2) 内核写路径：先定位
+        # 2) 先定位变量
         var = self._cached_var(key, cur, target)
         how = "cache"
         if var is None:
@@ -850,8 +933,26 @@ class Applier:
         rec["how"] = how
         rec["off"] = (var - self.jb.base) if var else None
         if var is None:
+            # 定位不到时，只有在 sysctl 读数已达标才不报问题
+            if cur == target:
+                rec.update(status="ALREADY", how="sysctl-only")
+                return True
             rec.update(status="NOT_LOCATABLE")
             return False
+        # 3) 是否已达标，必须以**变量真值**判定。
+        #    之前拿 sysctl 读数比较：freeze_* 是 EXPERIMENT_FACTOR 型，读出来是因子（常为 0），
+        #    于是目标为 0 的项（ratio / min_processes）被误判成 ALREADY 永久跳过，
+        #    其余项则因为"写完校验不过"被回滚。这就是"设了完全没效果"的另一个主因。
+        try:
+            vv = self.jb.kread32(var)
+            rec["var_value"] = vv
+        except Exception:
+            vv = None
+        if vv is not None and vv == (target & 0xFFFFFFFF):
+            rec.update(status="ALREADY", how="kread")
+            self._cache.setdefault("vars", {})[key] = {
+                "off": var - self.jb.base, "orig": vv, "target": target}
+            return True
         self._cache.setdefault("vars", {})[key] = {
             "off": var - self.jb.base, "orig": cur, "target": target}
         if not self.allow_write:
@@ -861,13 +962,13 @@ class Applier:
             rec.update(status="DRYRUN")
             return False
         logmsg("kwrite32 +0x%x = %d (%s)" % (var - self.jb.base, target, key))
-        if not self.jb.kwrite32(var, target):
-            rec.update(status="KW_FAIL")
-            return False
-        now = sysctl_get_int(sysctl_name)
-        if now != target:
-            logmsg("verify failed for %s (sysctl=%s) — rolling back" % (key, now))
-            self.jb.kwrite32(var, cur)      # 立即回滚
+        # 只以读回为准：libjailbreak 的 kwrite 有的版本返回 0=成功、有的返回非 0，
+        # 依赖返回值必然在某个版本上判错（这曾导致成功写入被当失败并回滚）。
+        self.jb.kwrite32(var, target)
+        now = self.jb.kread32(var)
+        if now != (target & 0xFFFFFFFF):
+            logmsg("write verify failed for %s (kread32=%s) — rolling back" % (key, now))
+            self.jb.kwrite32(var, vv if vv is not None else cur)   # 回滚到写入前的真值
             rec.update(status="VERIFY_FAIL_ROLLED_BACK")
             return False
         rec.update(status="APPLIED", how="kwrite+0x%x" % (var - self.jb.base))
@@ -896,9 +997,7 @@ class Applier:
             if cur_files >= target_files or disk >= target_files:
                 rec["prewarm"]["status"] = "ALREADY"
                 return
-            if not self.jb.kwrite64(hiw_addr, PREWARM_HIWATER):
-                rec["prewarm"]["status"] = "KW_FAIL_HIWATER"
-                return
+            self.jb.kwrite64(hiw_addr, PREWARM_HIWATER)   # 只以读回为准
             if self.jb.kread64(hiw_addr) != PREWARM_HIWATER:
                 rec["prewarm"]["status"] = "VERIFY_FAIL_HIWATER"
                 return
@@ -928,8 +1027,8 @@ class Applier:
         finally:
             # 无论成功失败都恢复 hiwater（原值），并读回校验
             try:
-                if not self.jb.kwrite64(hiw_addr, orig_hiw) or \
-                        self.jb.kread64(hiw_addr) != orig_hiw:
+                self.jb.kwrite64(hiw_addr, orig_hiw)       # 只以读回为准
+                if self.jb.kread64(hiw_addr) != orig_hiw:
                     logmsg("prewarm: WARN failed to restore hiwater 0x%x" % orig_hiw)
                     rec.setdefault("prewarm", {})["restore"] = "FAIL"
                 else:
@@ -981,10 +1080,7 @@ class Applier:
                 if self.dry_run:
                     continue
                 logmsg("kwrite64 +0x%x = 0x%x (%s)" % (taddr + idx - self.jb.base, tgt, tkey))
-                if not self.jb.kwrite64(taddr + idx, tgt):
-                    rec["status"] = "KW_FAIL_" + tkey
-                    ok_any = False
-                    continue
+                self.jb.kwrite64(taddr + idx, tgt)     # 只以读回为准
                 if self.jb.kread64(taddr + idx) != tgt:
                     self.jb.kwrite64(taddr + idx, cur)
                     rec["status"] = "VERIFY_FAIL_" + tkey
@@ -1028,7 +1124,8 @@ class Applier:
             logmsg("缩容 %d->%d 需要重启手机（磁盘已有 %d 个 swapfile）" % (cur, tgt, disk))
         else:
             logmsg("kwrite32 +0x%x = %d (config)" % (cfg - self.jb.base, tgt))
-            if self.jb.kwrite32(cfg, tgt) and self.jb.kread32(cfg) == tgt:
+            self.jb.kwrite32(cfg, tgt)             # 只以读回为准（见 apply_named 注释）
+            if self.jb.kread32(cfg) == tgt:
                 crec["status"] = "APPLIED"
             else:
                 self.jb.kwrite32(cfg, cur)
@@ -1048,8 +1145,11 @@ class Applier:
     def apply_all(self, targets):
         for key, tkey, sysctl_name, leaf, dflt in NAMED_TARGETS:
             try:
+                # freeze_enabled 是普通 RW int（vm.freeze_enabled），可以直接 sysctl 写；
+                # 其余是 EXPERIMENT_FACTOR 型，只能用内核写。
                 self.apply_named(key, tkey, sysctl_name, leaf,
-                                 self._tgt(tkey, dflt, targets))
+                                 self._tgt(tkey, dflt, targets),
+                                 try_sysctl=(key == "freeze_enabled"))
             except Exception as e:
                 logmsg("apply %s error: %s\n%s" % (key, e, traceback.format_exc()))
                 self.results[key] = {"status": "ERROR", "err": str(e)}
@@ -1070,20 +1170,7 @@ class Applier:
                 rec["status"] = "APPLIED" if (ok and sysctl_get_int(sysctl_name) == tgt) \
                     else "SYSCTL_FAIL(%d)" % err
             self.results[key] = rec
-        # freezer 使能：只报告 + 尝试 sysctl 打开（不做内核写）
-        fe = sysctl_get_int("vm.freeze_enabled")
-        if fe is not None:
-            rec = {"cur": fe, "target": 1, "how": "sysctl"}
-            if fe == 1:
-                rec["status"] = "ALREADY"
-            elif not self.allow_write:
-                rec["status"] = "PROBE_ONLY"
-            elif self.dry_run:
-                rec["status"] = "DRYRUN"
-            else:
-                ok, err = sysctl_set_int("vm.freeze_enabled", 1)
-                rec["status"] = "APPLIED" if ok else "SYSCTL_FAIL(%s)" % err
-            self.results["freeze_enabled"] = rec
+        # 注：vm.freeze_enabled 已并入 NAMED_TARGETS（sysctl 优先、失败退回内核写）
         try:
             self.apply_swap(targets)
         except Exception as e:
@@ -1271,17 +1358,20 @@ def build_probe_report(results, targets):
     L.append("device: %s / %s   (目标: %s / %s)" % (uname_info() + (TARGET_MACHINE, TARGET_OSVERSION)))
     L.append("=" * 78)
 
-    def row(k, cur, tgt, st, how):
-        return "%-24s cur=%-12s tgt=%-12s %-24s %s" % (k, cur, tgt, st, how or "")
+    def row(k, cur, tgt, st, how, vv=None):
+        tail = ""
+        if vv is not None and vv != cur:
+            tail = "  var=%s" % vv   # 内核里变量的真值（与 sysctl 读值不同说明是 EXPERIMENT_FACTOR 型）
+        return "%-24s cur=%-12s tgt=%-12s %-24s %s%s" % (k, cur, tgt, st, how or "", tail)
 
     for key, tkey, sysctl_name, leaf, dflt in NAMED_TARGETS:
         r = results.get(key, {})
-        L.append(row(key, r.get("cur"), r.get("target"), r.get("status"), r.get("how")))
+        L.append(row(key, r.get("cur"), r.get("target"), r.get("status"), r.get("how"),
+                     r.get("var_value")))
     for key, tkey, sysctl_name, dflt in SYSCTL_ONLY_TARGETS:
         r = results.get(key, {})
-        L.append(row(key, r.get("cur"), r.get("target"), r.get("status"), r.get("how")))
-    r = results.get("freeze_enabled", {})
-    L.append(row("freeze_enabled", r.get("cur"), 1, r.get("status"), r.get("how")))
+        L.append(row(key, r.get("cur"), r.get("target"), r.get("status"), r.get("how"),
+                     r.get("var_value")))
     r = results.get("swap_triple", {})
     L.append(row("swap_triple",
                  "(%s,%s,%s)" % (r.get("a"), r.get("b"), r.get("c")),
@@ -1337,11 +1427,63 @@ def single_instance():
         return True
 
 
+def selftest():
+    """只读自检：确认 libjailbreak 是否可用、ABI 是否匹配、内核基址是否定位到。
+    不做任何内核写入，输出可以直接发回排查。"""
+    L = []
+    L.append("=" * 78)
+    L.append("SwapFix selftest (read-only, 不写内核)")
+    L.append("=" * 78)
+    machine, osv = uname_info()
+    gate = (machine == TARGET_MACHINE and osv == TARGET_OSVERSION)
+    L.append("device        : %s  %s" % (machine, osv))
+    L.append("target gate   : %s %s -> %s" % (
+        TARGET_MACHINE, TARGET_OSVERSION, "MATCH" if gate else "NO MATCH (daemon 只会探测，不写内核)"))
+    L.append("prefs         : %s" % PREFS_PLIST)
+    L.append("prefs content : %s" % json.dumps(load_prefs(), default=str)[:200])
+
+    jb = Jailbreak()
+    ok = jb.load()
+    L.append("libjailbreak  : %s" % ("LOADED" if ok else "FAILED"))
+    if jb.path:
+        L.append("  path        : %s" % jb.path)
+    if not ok:
+        L.append("-" * 78)
+        L.append("结论: 内核读写不可用 -> daemon 无法做任何修改，功能必然无效。")
+        L.append("  常见原因: 未越狱 / libjailbreak 路径不对 / 越狱工具版本与 ABI 不符。")
+        L.append("  请把上面内容发回。")
+        return "\n".join(L)
+
+    raw = getattr(jb, "gsi_raw", None) or ()
+    L.append("slide         : 0x%x" % jb.gsi[0])
+    if raw:
+        L.append("gSystemInfo[0..7] (原始 qword，用于核对结构布局):")
+        for i, v in enumerate(raw[:8]):
+            L.append("  +0x%02x  %#018x  %s" % (i * 8, v,
+                     "(== base)" if v == jb.base else ""))
+    magic = jb.kread32(jb.base)
+    L.append("kernel base   : 0x%x  magic=0x%x %s" % (
+        jb.base, magic, "OK" if magic == 0xFEEDFACF else "BAD"))
+    L.append("-" * 78)
+    L.append("sysctl 当前值（EXPERIMENT_FACTOR 型读出的是因子，不等于变量真值）：")
+    for key, tkey, name, leaf, dflt in NAMED_TARGETS:
+        L.append("  %-58s %s" % (name, sysctl_get_int(name)))
+    for key, tkey, name, dflt in SYSCTL_ONLY_TARGETS:
+        L.append("  %-58s %s" % (name, sysctl_get_int(name)))
+    L.append("  %-58s %s" % ("vm.swapusage(raw)", (sysctl_get_raw("vm.swapusage", 24) or b"").hex()))
+    L.append("  %-58s %s" % ("disk swapfiles", count_swapfiles()))
+    L.append("-" * 78)
+    L.append("结论: libjailbreak 与内核基址正常。下一步跑 --probe 看各参数定位结果：")
+    L.append("  /var/jb/usr/bin/python3 /var/jb/usr/local/bin/swapfixd.py --probe")
+    return "\n".join(L)
+
+
 def main():
     args = sys.argv[1:]
     probe = "--probe" in args
     apply_once = "--apply-once" in args
     show_status = "--status" in args
+    do_selftest = "--selftest" in args
     reset_cache = "--reset-cache" in args
     dry = "--dry-run" in args
     force = "--force-device" in args
@@ -1359,6 +1501,10 @@ def main():
             print("removed %s" % OFFSETS_PATH)
         except Exception:
             pass
+        return 0
+
+    if do_selftest:
+        print(selftest())
         return 0
 
     if show_status:

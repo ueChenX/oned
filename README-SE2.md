@@ -5,19 +5,30 @@
 
 | 产物 | 位置 | 说明 |
 |---|---|---|
-| **带原生版的 deb（推荐）** | `dist/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（77 KB，CI 产出） | 原生 daemon + python 兜底 + 设置界面，启动器自动优先用原生版；含 swap 预热 |
-| `swapfixd.native` | `dist/swapfixd.native`（89 KB，arm64e + ldid 签名） | 单独取出的原生二进制，工程里 `native/swapfixd.m` 是它的源码 |
+| **带原生版的 deb（推荐）** | `dist/com.gavin.swapfix_0.7.2_iphoneos-arm64e.deb`（CI 产出） | 原生 daemon + python 兜底 + 设置界面，启动器自动优先用原生版；含 swap 预热 |
+| `swapfixd.native` | `dist/swapfixd.native`（arm64e + ldid 签名） | 单独取出的原生二进制，工程里 `native/swapfixd.m` 是它的源码 |
 | `swapfixd.native.entitlements.plist` | `dist/` | 签名时使用的权限清单 |
-| 纯 python 版 deb | 项目根目录 `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（57 KB） | 本机打包、零编译，可作兜底/对比；同样含 swap 预热 |
+| 纯 python 版 deb | 项目根目录 `com.gavin.swapfix_0.7.2_iphoneos-arm64e.deb` | 本机打包、零编译，可作兜底/对比；同样含 swap 预热 |
 
-- CI 运行（含 swap 预热）：[Build native daemon（成功）](https://github.com/ueChenX/oned/actions/runs/47324462456) ——
-  缓存 Theos → 模拟内核测试 → clang 编译 → ldid 签名 → Mach-O/权限校验 → 打包，全部绿色。
-- 校验结果：原生二进制为 `cffaedfe0c000001`（arm64e Mach-O），`ldid -e` 含
-  `com.apple.private.memorystatus` 和 `com.apple.private.jetsam.modify-priority`；
-  deb 内二进制与产物 SHA-256 一致（`e9dfe3c43ffbb844…`），34 个 ar/tar 成员、7 个关键路径齐全，
-  `swapfix.targets.json` 含 `swap_prewarm` 开关。
+## v0.7.2：修复"设置看起来成功、实际完全没生效"
+
+上一版的问题不在设置界面，而是 daemon 写内核的四个环节同时出错，任何一条都足以让功能整体失效：
+
+| # | 问题 | 后果 |
+|---|---|---|
+| 1 | **kwrite 返回值语义反了**。Dopamine 的 `kwrite32/kwrite64` 返回 **0 = 成功**（`primitives.c` 里 `kwrite32 -> kwritebuf -> return 0`），代码按"非 0 = 成功"判断 | 每次成功写入都被当成失败：swap config 写完立刻**回滚**，所以 2GB 上限永远变不上去；其余参数报 KW_FAIL |
+| 2 | **用 sysctl 读数校验内核变量**。`freeze_*` 是 `EXPERIMENT_FACTOR` 型，sysctl 读到的是"实验因子"（常为 0），不是变量真值 | 写完校验必然不通过 → 全部回滚；目标为 0 的项（ratio/min_processes）还会被误判 ALREADY 永久跳过 |
+| 3 | **`swap_all_apps` 定位字符串写错**。它在 XNU 里注册的名字就是 `swap_all_apps`（无 `memorystatus_` 前缀），代码却用 `memorystatus_swap_all_apps` 去 `__cstring` 搜索 | 永远搜不到 → NOT_LOCATABLE → iPad 式整 App 换出完全没启用 |
+| 4 | **kernel base 依赖 Dopamine 1.x 的 `gSystemInfo` 布局**。3.x 是 `kernelConstant{slide, staticBase, staticSptmBase, staticTxmBase, base, virtBase,…}`，代码取前 4 个当 `(slide, sbase, base, vbase)` | 字段错位，base 可能找错或找不到；现在改为不假设布局，扫描前 0x100 字节逐个做 Mach-O magic 校验 |
+
+另外补了：
+- `vm.freeze_enabled` 并入正式目标（sysctl 优先，失败退回内核写）——它是 freezer 总开关，为 0 时上面所有 freeze 参数都毫无意义；
+- triple 识别支持"已应用态" `[a, MAX, MAX]`，清缓存后不会失联；
+- 新增 `tools/test_regress.py`，用**Dopamine 真实语义**（kwrite 返回 0、sysctl 读数≠真值）做的 6 项回归测试；
+- 新增 `--selftest`：只读自检，一条命令看清 libjailbreak 是否可用、base 是否定位到、各项当前值。
+
 - **v0.7.1 修复**：v0.7.0 把 `kern.osversion`（字符串 "21D61"）当整数读取，导致设备 gate 永不匹配、
-  daemon 一直处于"仅探测不写入"。v0.7.1 改为按字符串读取，并加了回归测试。**请勿再使用 0.7.0。**
+  daemon 一直处于"仅探测不写入"。**请勿使用 0.7.0 / 0.7.1。**
 
 ---
 
@@ -32,7 +43,7 @@
     `com.apple.private.memorystatus` → 用 `tools/build_deb.py --native` 打出完整 deb；
   - 也可在 Actions 页面手动 Run workflow。
 - 打开该次运行页，在底部 **Artifacts** 下载 `swapfix-se2-native`，里面有：
-  - `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（原生 + python 兜底 + 设置界面）
+  - `com.gavin.swapfix_0.7.2_iphoneos-arm64e.deb`（原生 + python 兜底 + 设置界面）
   - `swapfixd.native`、`swapfixd.native.entitlements.plist`
 
 本地目录已是 git 仓库，之后改了代码只需：
@@ -60,7 +71,7 @@ git -c http.https://github.com.proxy= push        # 绕开本机失效的 7890 �
 原版把内核偏移硬编码在 `swapfixd.native` 里，换机型就会写错地址导致 panic。
 本移植版按《SwapFix-移植指南》的推荐路线重写 daemon，**不含任何硬编码偏移**：
 
-| 项目 | 原版 0.6.4 | 本移植版 0.7.1 |
+| 项目 | 原版 0.6.4 | 本移植版 0.7.2 |
 |---|---|---|
 | 内核变量定位 | 硬编码偏移（仅 20B101） | 运行时动态定位 + 交叉校验 |
 | 设备 gate | iPhone14,6 / 20B101 | iPhone12,8 / 21D61（其他设备仅探测） |
@@ -102,16 +113,24 @@ git -c http.https://github.com.proxy= push        # 绕开本机失效的 7890 �
 2. 把 deb 传到设备（AirDrop / scp / 文件 App）。
 3. 安装：
    ```sh
-   dpkg -i /var/mobile/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb   # CI 产出的带原生版 deb
+   dpkg -i /var/mobile/com.gavin.swapfix_0.7.2_iphoneos-arm64e.deb   # CI 产出的带原生版 deb
    ```
    postinst 自动：写默认偏好（2GB swap）、给 python3 签 memorystatus entitlements、启动 LaunchDaemon。
-4. **先跑只读探测（强烈建议，指南要求）**：
+4. **先跑自检（30 秒）**，确认越狱原语和内核基址没问题：
+   ```sh
+   /var/jb/usr/local/bin/swapfixd --selftest
+   ```
+   正常会看到 `libjailbreak: OK`、`kernel base: 0x… magic=0xfeedfacf OK`，
+   以及每个参数的 sysctl 读数（`EXPERIMENT_FACTOR` 型读到的是因子，属正常）。
+   如果这里就失败（libjailbreak FAILED / magic BAD），把输出发回来。
+
+5. **再跑只读探测（强烈建议，指南要求）**：
    ```sh
    # 原生版存在就用原生（快），否则 python：
    /var/jb/usr/local/bin/swapfixd --probe
    ```
    原生版几秒内出结果；python 版首次要扫内核（**1–10 分钟**，看日志进度）。
-   输出表格里全部 `LOCATED / ALREADY` 才算通过；出现 `NOT_FOUND / NOT_LOCATABLE`
+   输出表格里全部 `LOCATED / ALREADY / PROBE_ONLY` 才算通过；出现 `NOT_FOUND / NOT_LOCATABLE`
    就把完整输出发回来，**不要**继续写内核。
 
 > 注意：探测前最好先停掉后台 daemon，避免两者同时各扫一遍：

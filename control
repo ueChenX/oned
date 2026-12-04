@@ -1,9 +1,9 @@
 Package: com.gavin.swapfix
 Name: SwapFix (SE2 / iOS 17.3.1 port)
-Version: 0.7.1
+Version: 0.7.2
 Architecture: iphoneos-arm64e
 Section: Tweaks
 Depends: firmware (>= 16.0), preferenceloader
 Maintainer: gavin
 Author: gavin
-Description: swapfile 2GB/禁删 + iPad 式 freezer + App 保护。SE2 移植版：无硬编码偏移，运行时动态定位 + sysctl 交叉校验；iPhone SE2 (iPhone12,8) / iOS 17.3.1 (21D61) 之外仅探测不写入。daemon 为 python3（零编译）+ 可选原生版（GitHub Actions 编译）。
+Description: swapfile 2GB/禁删 + iPad 式 freezer + App 保护。SE2 移植版：无硬编码偏移，运行时动态定位 + 写后读回校验；iPhone SE2 (iPhone12,8) / iOS 17.3.1 (21D61) 之外仅探测不写入。0.7.2 修复"设置成功但功能不生效"：kwrite 返回值语义反了导致写入被回滚、EXPERIMENT_FACTOR sysctl 被当作真值（误判 ALREADY / 校验失败回滚）、swap_all_apps 定位字符串写错、kernel base 依赖 Dopamine 1.x 的 gSystemInfo 布局。daemon 为 python3（零编译）+ 可选原生版。
