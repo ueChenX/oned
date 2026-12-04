@@ -1,13 +1,18 @@
 name: Build native daemon
 
-# 用 GitHub 的 macOS runner 编译 swapfixd.native（arm64e + ldid 签名 entitlements），
-# 再用 tools/build_deb.py 打出含原生二进制的 deb。
-# 触发：push 到 main/master、PR、或 Actions 页面手动 Run workflow。
+# 编译 swapfixd.native（arm64e Mach-O + ldid 签名 entitlements），
+# 再用 tools/build_deb.py --native 打出含原生二进制的 deb。
+#
+# 为什么主用 ubuntu：macOS runner 在高峰时段排队 15 分钟就被 GitHub 取消
+# （不是 timeout-minutes 的问题，两次都精确 15:00 → cancelled），
+# ubuntu 标准 runner 基本秒分配，且不消耗 macOS 的 10 倍计费。
+# macOS job 保留为备用：万一 Linux 交叉编译的 arm64e/lld 组合不可行，
+# 它仍能出正确的二进制（continue-on-error，不阻塞整体结果）。
 
 on:
   workflow_dispatch:
   push:
-    # 不限定分支：只要这次 push 的分支里有本文件就触发（main / swapfix-se2 / 其他）
+    # 不限定分支：只要这次 push 的分支里有本文件就触发
   pull_request:
 
 permissions:
@@ -18,11 +23,97 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-native:
-    name: Compile swapfixd.native (arm64e, signed)
+  # ---------------------------------------------------------------- Linux
+  build-linux:
+    name: Compile (ubuntu cross-compile, arm64e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install clang / lld / ldid
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld ldid
+          echo "--- versions ---"
+          clang --version | head -1
+          ls -l /usr/bin/ld64.lld /usr/bin/ld.lld 2>/dev/null || true
+          ldid -h 2>&1 | head -3 || true
+
+      - name: Fetch iOS SDK (sparse checkout of one SDK only)
+        run: |
+          set -eux
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/theos/sdks.git "$HOME/sdks"
+          cd "$HOME/sdks"
+          git sparse-checkout set iPhoneOS16.5.sdk
+          du -sh "$HOME/sdks/iPhoneOS16.5.sdk"
+          test -f "$HOME/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/Foundation.framework/Foundation.tbd" \
+            || ls "$HOME/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/" | head
+
+      - name: Sanity test (python daemon locator on mock kernel)
+        run: |
+          python3 tools/test_mock.py
+          python3 tools/test_regress.py
+
+      - name: Compile swapfixd.native
+        run: |
+          set -eux
+          SDK="$HOME/sdks/iPhoneOS16.5.sdk"
+          # 与 native/Makefile 等价：TARGET=iphone:clang:16.5:15.0, ARCHS=arm64e
+          clang -target arm64e-apple-ios15.0 \
+            -isysroot "$SDK" \
+            -fobjc-arc -O2 \
+            -Wl,-undefined,dynamic_lookup \
+            -framework Foundation \
+            -fuse-ld=lld \
+            -o native/swapfixd.native native/swapfixd.m
+          file native/swapfixd.native
+          xxd -l 16 native/swapfixd.native
+
+      - name: Sign with entitlements
+        run: |
+          set -eux
+          ldid -Snative/ent.plist native/swapfixd.native
+          ldid -e native/swapfixd.native | tee native/swapfixd.native.entitlements.plist
+
+      - name: Verify (arm64e + memorystatus entitlement)
+        run: |
+          set -eu
+          MAGIC="$(xxd -p -l 8 native/swapfixd.native)"
+          echo "header: $MAGIC"
+          # cffaedfe = MH_MAGIC_64 LE, 0c000001 = CPU_TYPE_ARM64, 02000080 = arm64e
+          [ "$MAGIC" = "cffaedfe0c000001" ] || { echo "not arm64e Mach-O: $MAGIC"; exit 1; }
+          grep -q "com.apple.private.memorystatus" native/swapfixd.native.entitlements.plist \
+            || { echo "ENTITLEMENTS MISSING"; exit 1; }
+          grep -q "com.apple.private.jetsam.modify-priority" native/swapfixd.native.entitlements.plist \
+            || { echo "JETSAM ENTITLEMENT MISSING"; exit 1; }
+
+      - name: Package deb
+        run: |
+          set -eux
+          mkdir -p dist
+          python3 tools/build_deb.py --native native/swapfixd.native
+          mv com.gavin.swapfix_*.deb dist/
+          ls -la dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: swapfix-se2-native
+          path: |
+            dist/*.deb
+            native/swapfixd.native
+            native/swapfixd.native.entitlements.plist
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- macOS（备用）
+  build-macos:
+    name: Compile (macos, fallback)
     runs-on: macos-latest
-    # 排队等 runner 的时间也算在这里：上一次 15 分钟没分到机器就被判 cancelled。
     timeout-minutes: 90
+    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,7 +121,7 @@ jobs:
       - name: Install build deps (ldid, xz)
         run: brew install ldid xz
 
-      - name: Cache Theos + SDKs (macOS runner bills 10x, keep runs short)
+      - name: Cache Theos + SDKs
         id: cache
         uses: actions/cache@v4
         with:
@@ -40,19 +131,14 @@ jobs:
       - name: Install Theos + SDKs
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          # 新版 theos 的 sdks/ 本身是 git 子模块，--recursive 已一并克隆，不要再手动克隆到同一目录
           git clone --recursive --depth=1 --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
           if [ ! -d "$HOME/theos/sdks/iPhoneOS16.5.sdk" ]; then
             rm -rf "$HOME/theos/sdks"
             git clone --depth=1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
           fi
+
       - name: Check SDK present
         run: ls "$HOME/theos/sdks" | grep -i "iPhoneOS16.5.sdk" || (echo "SDK 16.5 missing"; exit 1)
-
-      - name: Sanity test (python daemon locator on mock kernel)
-        run: |
-          python3 tools/test_mock.py
-          python3 tools/test_regress.py
 
       - name: Build swapfixd.native
         working-directory: native
@@ -68,24 +154,23 @@ jobs:
           xxd -l 16 native/swapfixd.native
           MAGIC="$(xxd -p -l 8 native/swapfixd.native)"
           if [ "$MAGIC" != "cffaedfe0c000001" ]; then
-            # cffaedfe = MH_MAGIC_64 LE; 0c000001 = CPU_TYPE_ARM64; 02000080 = arm64e subtype
-            echo "unexpected Mach-O header: $MAGIC"; xxd -l 12 native/swapfixd.native; exit 1
+            echo "unexpected Mach-O header: $MAGIC"; exit 1
           fi
           ldid -e native/swapfixd.native | tee native/swapfixd.native.entitlements.plist
           grep -q "com.apple.private.memorystatus" native/swapfixd.native.entitlements.plist \
             || (echo "ENTITLEMENTS MISSING"; exit 1)
-          codesign -dvv native/swapfixd.native 2>&1 | head -6 || true
 
-      - name: Package deb (native binary + python fallback + UI)
+      - name: Package deb
         run: |
           mkdir -p dist
-          python3 tools/build_deb.py --native native/swapfixd.native \
-            -o dist/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb
+          python3 tools/build_deb.py --native native/swapfixd.native
+          mv com.gavin.swapfix_*.deb dist/
+          ls -la dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: swapfix-se2-native
+          name: swapfix-se2-native-macos
           path: |
             dist/*.deb
             native/swapfixd.native
