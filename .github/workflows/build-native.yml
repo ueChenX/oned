@@ -39,8 +39,12 @@ jobs:
       - name: Install Theos + SDKs
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
+          # 新版 theos 的 sdks/ 本身是 git 子模块，--recursive 已一并克隆，不要再手动克隆到同一目录
           git clone --recursive --depth=1 --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
-          git clone --depth=1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+          if [ ! -d "$HOME/theos/sdks/iPhoneOS16.5.sdk" ]; then
+            rm -rf "$HOME/theos/sdks"
+            git clone --depth=1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+          fi
       - name: Check SDK present
         run: ls "$HOME/theos/sdks" | grep -i "iPhoneOS16.5.sdk" || (echo "SDK 16.5 missing"; exit 1)
 
