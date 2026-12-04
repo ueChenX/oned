@@ -5,16 +5,17 @@
 
 | 产物 | 位置 | 说明 |
 |---|---|---|
-| **带原生版的 deb（推荐）** | `dist/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（73 KB，CI 产出） | 原生 daemon + python 兜底 + 设置界面，启动器自动优先用原生版 |
+| **带原生版的 deb（推荐）** | `dist/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（77 KB，CI 产出） | 原生 daemon + python 兜底 + 设置界面，启动器自动优先用原生版；含 swap 预热 |
 | `swapfixd.native` | `dist/swapfixd.native`（89 KB，arm64e + ldid 签名） | 单独取出的原生二进制，工程里 `native/swapfixd.m` 是它的源码 |
 | `swapfixd.native.entitlements.plist` | `dist/` | 签名时使用的权限清单 |
-| 纯 python 版 deb | 项目根目录 `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（54 KB） | 本机打包、零编译，可作兜底/对比 |
+| 纯 python 版 deb | 项目根目录 `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（57 KB） | 本机打包、零编译，可作兜底/对比；同样含 swap 预热 |
 
-- CI 运行：[Build native daemon #4（成功）](https://github.com/ueChenX/oned/actions/runs/47316460754) ——
+- CI 运行（含 swap 预热）：[Build native daemon（成功）](https://github.com/ueChenX/oned/actions/runs/47324462456) ——
   缓存 Theos → 模拟内核测试 → clang 编译 → ldid 签名 → Mach-O/权限校验 → 打包，全部绿色。
 - 校验结果：原生二进制为 `cffaedfe0c000001`（arm64e Mach-O），`ldid -e` 含
   `com.apple.private.memorystatus` 和 `com.apple.private.jetsam.modify-priority`；
-  deb 内二进制与产物 SHA-256 一致（`4d1304d6fbdee2a4…`），34 个 ar/tar 成员、7 个关键路径齐全。
+  deb 内二进制与产物 SHA-256 一致（`e9dfe3c43ffbb844…`），34 个 ar/tar 成员、7 个关键路径齐全，
+  `swapfix.targets.json` 含 `swap_prewarm` 开关。
 - **v0.7.1 修复**：v0.7.0 把 `kern.osversion`（字符串 "21D61"）当整数读取，导致设备 gate 永不匹配、
   daemon 一直处于"仅探测不写入"。v0.7.1 改为按字符串读取，并加了回归测试。**请勿再使用 0.7.0。**
 
