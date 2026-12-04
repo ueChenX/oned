@@ -3,13 +3,20 @@
 将 gavin 的 SwapFix 0.6.4（原适配 iPhone14,6 / iOS 16.1.1 / 20B101）移植到
 **iPhone SE2 (iPhone12,8) / iOS 17.3.1 (21D61) / Dopamine 3.x (rootless)**。
 
-| 产物 | 来源 | 说明 |
+| 产物 | 位置 | 说明 |
 |---|---|---|
-| `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb` | 本机打包（已生成，54 KB） | 纯 python3 版 daemon，零编译，装了 python3 即可用 |
-| 同名 deb（**含 `swapfixd.native`**） | **GitHub Actions 编译** | 原生 daemon，启动器自动优先使用；扫描快一个数量级 |
+| **带原生版的 deb（推荐）** | `dist/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（73 KB，CI 产出） | 原生 daemon + python 兜底 + 设置界面，启动器自动优先用原生版 |
+| `swapfixd.native` | `dist/swapfixd.native`（89 KB，arm64e + ldid 签名） | 单独取出的原生二进制，工程里 `native/swapfixd.m` 是它的源码 |
+| `swapfixd.native.entitlements.plist` | `dist/` | 签名时使用的权限清单 |
+| 纯 python 版 deb | 项目根目录 `com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb`（54 KB） | 本机打包、零编译，可作兜底/对比 |
 
-> **v0.7.1 修复**：v0.7.0 把 `kern.osversion`（字符串 "21D61"）当整数读取，导致设备 gate 永不匹配、
-> daemon 一直处于"仅探测不写入"。v0.7.1 改为按字符串读取，并加了回归测试。**请勿再使用 0.7.0。**
+- CI 运行：[Build native daemon #4（成功）](https://github.com/ueChenX/oned/actions/runs/47316460754) ——
+  缓存 Theos → 模拟内核测试 → clang 编译 → ldid 签名 → Mach-O/权限校验 → 打包，全部绿色。
+- 校验结果：原生二进制为 `cffaedfe0c000001`（arm64e Mach-O），`ldid -e` 含
+  `com.apple.private.memorystatus` 和 `com.apple.private.jetsam.modify-priority`；
+  deb 内二进制与产物 SHA-256 一致（`4d1304d6fbdee2a4…`），34 个 ar/tar 成员、7 个关键路径齐全。
+- **v0.7.1 修复**：v0.7.0 把 `kern.osversion`（字符串 "21D61"）当整数读取，导致设备 gate 永不匹配、
+  daemon 一直处于"仅探测不写入"。v0.7.1 改为按字符串读取，并加了回归测试。**请勿再使用 0.7.0。**
 
 ---
 
@@ -94,7 +101,7 @@ git -c http.https://github.com.proxy= push        # 绕开本机失效的 7890 �
 2. 把 deb 传到设备（AirDrop / scp / 文件 App）。
 3. 安装：
    ```sh
-   dpkg -i /var/mobile/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb
+   dpkg -i /var/mobile/com.gavin.swapfix_0.7.1_iphoneos-arm64e.deb   # CI 产出的带原生版 deb
    ```
    postinst 自动：写默认偏好（2GB swap）、给 python3 签 memorystatus entitlements、启动 LaunchDaemon。
 4. **先跑只读探测（强烈建议，指南要求）**：
@@ -206,5 +213,8 @@ swapfix-se2/                          # = GitHub 仓库根目录
   完整测试通过（PAC 掩码、EXPERIMENT_FACTOR 解引用、字符串/triple 陷阱、config 交叉校验、
   设备 gate 回归）。
 - **未在真实设备上验证**——首次务必先 `--probe`，全部 LOCATED 再放行写入。
-- **原生版源码未经本机编译**（Windows 无 iOS SDK）：已逐行审查并修正多处问题，
-  由 GitHub Actions 做真实编译 + 签名 + 二进制校验；若 CI 报编译错误，把日志发回来即可。
+- 原生版已由 GitHub Actions 真实编译成功（macOS + Theos + iPhoneOS16.5 SDK，见上面的运行链接），
+  编译过程中修掉了 4 类实际错误：`libproc.h` 不在 iOS SDK、常量与 `sys/sysctl.h` 宏冲突、
+  缺 `sys/stat.h`、theos 自带 `sdks/` 子模块。编译产物与 deb 已在本机做结构/签名/哈希校验。
+- 本机（Windows）无 iOS SDK，无法自行编译或做真机验证；两版 daemon 的逻辑共用同一套
+  模拟内核测试（8 项，CI 上也跑过）。
