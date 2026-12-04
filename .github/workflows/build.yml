@@ -7,27 +7,29 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang + lld (Mach-O linker)
+      - name: Show toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld
-          clang --version
-          ls -l /usr/bin/ld64.lld || true
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
 
-      - name: Compile preference bundle
+      - name: Compile arm64e preference bundle
         run: |
           set -eux
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           mkdir -p out/SwapFix.bundle
-          clang -target arm64-apple-ios14.0 -fobjc-arc -bundle -nodefaultlibs \
-            -fuse-ld=lld \
+          xcrun --sdk iphoneos clang \
+            -target arm64e-apple-ios14.0 \
+            -isysroot "$SDK" \
+            -fobjc-arc -bundle \
+            -framework UIKit -framework Foundation \
             -Wl,-undefined,dynamic_lookup \
             -o out/SwapFix.bundle/SwapFix prefs/SwapFixRootListController.m
           cp prefs/Info.plist prefs/Root.plist prefs/icon.png prefs/icon@2x.png out/SwapFix.bundle/
-          file out/SwapFix.bundle/SwapFix || true
+          file out/SwapFix.bundle/SwapFix
           ls -l out/SwapFix.bundle
 
       - name: Upload bundle
