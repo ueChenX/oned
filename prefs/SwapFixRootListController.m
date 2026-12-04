@@ -3,6 +3,10 @@
    功能：读取 com.swapfix 偏好里由 daemon 写入的 capacity_mb / created_mb / used_str，
    在设置页底部追加一组“容量上限 / 实际已创建”的显示行。 */
 
+#ifndef nil
+#define nil ((id)0)
+#endif
+
 @interface NSObject
 @end
 
