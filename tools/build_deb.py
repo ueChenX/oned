@@ -126,7 +126,16 @@ def control_field(ctl, key):
 
 def build_deb(out_path, native_bin=None):
     entries = collect_entries(native_bin)
-    data_tar = tar_gz(entries)
+    # 版本标记：启动器据此判断 swapfixd.native 是否与本次安装的 deb 同版本。
+    # 否则只装 python 版 deb 时，上一版遗留的 native 仍会被优先执行，修复等于没生效。
+    ctl_txt = open(os.path.join(ROOT, "control"), encoding="utf-8").read()
+    version = control_field(ctl_txt, "Version:") or "0"
+    extra_data = [("./var/jb/usr/local/etc/swapfix.version", 0o644,
+                   (version + "\n").encode("utf-8"))]
+    if native_bin:
+        extra_data.append(("./var/jb/usr/local/etc/swapfix.native.version", 0o644,
+                           (version + "\n").encode("utf-8")))
+    data_tar = tar_gz(entries, extra=extra_data)
     md5_lines = []
     for arc, mode, fp, isdir in entries:
         if isdir:

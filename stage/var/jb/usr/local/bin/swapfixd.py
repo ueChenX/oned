@@ -953,8 +953,12 @@ class Applier:
             self._cache.setdefault("vars", {})[key] = {
                 "off": var - self.jb.base, "orig": vv, "target": target}
             return True
+        # 缓存里记"变量真值"而不是 sysctl 读数：EXPERIMENT_FACTOR 型 sysctl 的读数
+        # 不等于变量值，写错了下次校验必然失败，于是每次启动都全量重扫。
         self._cache.setdefault("vars", {})[key] = {
-            "off": var - self.jb.base, "orig": cur, "target": target}
+            "off": var - self.jb.base,
+            "orig": vv if vv is not None else cur,
+            "target": target}
         if not self.allow_write:
             rec.update(status="PROBE_ONLY" if not self.dry_run else "DRYRUN")
             return False

@@ -657,8 +657,6 @@ static BOOL apply_named(NamedTarget *t, int target, BOOL trySysctl, NSMutableDic
             rec[@"status"] = @"NOT_LOCATABLE";
             return NO;
         }
-        g_vars[[NSString stringWithUTF8String:t->key]] =
-            @{@"off": @(var - g_base), @"orig": @(cur), @"target": @(target)};
         rec[@"how"] = @"oid";
     }
     rec[@"off"] = @(var - g_base);
@@ -667,11 +665,12 @@ static BOOL apply_named(NamedTarget *t, int target, BOOL trySysctl, NSMutableDic
     //    （ratio / min_processes）被误判成 ALREADY 永久跳过——这也是"没效果"的主因之一。
     int vv = (int)p_kread32(var);
     rec[@"var_value"] = @(vv);
+    // 缓存里记变量真值而不是 sysctl 读数，否则下次校验必然失败、每次启动都全量重扫
+    g_vars[[NSString stringWithUTF8String:t->key]] =
+        @{@"off": @(var - g_base), @"orig": @(vv), @"target": @(target)};
     if (vv == target) {
         rec[@"status"] = @"ALREADY";
         rec[@"how"] = @"kread";
-        g_vars[[NSString stringWithUTF8String:t->key]] =
-            @{@"off": @(var - g_base), @"orig": @(vv), @"target": @(target)};
         return YES;
     }
     if (!g_allowWrite) { rec[@"status"] = g_dryRun ? @"DRYRUN" : @"PROBE_ONLY"; return NO; }
